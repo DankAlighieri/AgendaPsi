@@ -3,7 +3,7 @@ from uuid import uuid4
 from django.http import HttpResponseBadRequest
 from .forms import ConsultaForm, HorarioIndividualForm, HorariosLoteForm, LoginForm, ProfissionalFormCadastro, PacienteFormCadastro, ProfissionalFormUpdate,TratamentoFormCadastro
 from .models import Consulta
-from .services import agendar_consulta, criar_horario_individual, criar_horarios_lote, horarios_futuros, intervalo_semana, agrupar_por_dia
+from .services import agendar_consulta, criar_horario_individual, criar_horarios_lote, horarios_futuros, intervalo_semana, agrupar_por_dia, ChaveIdempotenciaReutilizada, ConflitoAgendamento, agendar_consulta
 from .decorators import profissional_required
 from django.core.exceptions import ValidationError
 from django.shortcuts import render, redirect
@@ -155,18 +155,34 @@ def agenda_profissional(req):
 def cadastro_consulta(req):
     profissional = req.profissional
     form = ConsultaForm(req.POST if req.method == 'POST' else None, profissional=profissional)
+    chave = (
+        req.headers.get('Idempotency-Key')
+        or req.POST.get('chave_idempotencia')
+        or str(uuid4())
+    )
+    status = 200
     if req.method == 'POST' and form.is_valid():
         try:
             agendar_consulta(
-                profissional=profissional, paciente=form.cleaned_data['paciente'],
+                profissional=profissional,
+                paciente=form.cleaned_data['paciente'],
                 horario=form.cleaned_data['agenda'],
+                chave_idempotencia=chave[:255],
             )
+        except ConflitoAgendamento as exc:
+            form.add_error(None, exc)
+            status = 409
+        except ChaveIdempotenciaReutilizada as exc:
+            form.add_error(None, exc)
+            status = 422
         except ValidationError as exc:
             form.add_error(None, exc)
         else:
-            messages.success(req, 'Consulta agendada com sucesso! O horário está ocupado.')
+            messages.success(req, 'Consulta agendada com sucesso! O horário agora está ocupado.')
             return redirect('agendaProfissional')
-    return render(req, 'consulta.html', {'profissional': profissional, 'form': form})
+    return render(req, 'consulta.html', {
+        'profissional': profissional, 'form': form, 'chave_idempotencia': chave,
+    }, status=status)
 
 @profissional_required
 def gerenciar_horarios(req):
