@@ -1,12 +1,16 @@
 from datetime import datetime, time, timedelta
+from importlib import import_module
 from io import StringIO
+from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
+from django.apps import apps as django_apps
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.core.management import call_command
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, connection, transaction
+from django.forms import modelform_factory
 from django.test import TestCase
 from django.urls import reverse
 from django.utils import timezone
@@ -701,6 +705,21 @@ class CadastroProfissionalTests(TestCase):
         self.assertEqual(profissional.crp, '0212345')
         self.assertEqual(profissional.user.username, 'carla@example.com')
 
+    def test_cadastro_remove_todos_os_caracteres_que_nao_sao_digitos(self):
+        response = self.client.post(
+            reverse('cadastroProfissional'),
+            self.dados(crp='0A2 / 1B2345'),
+        )
+        self.assertRedirects(response, reverse('login'))
+        self.assertEqual(Profissional.objects.get().crp, '0212345')
+
+    def test_crp_aceita_limites_de_registro_e_qualquer_regiao_com_dois_digitos(self):
+        for crp, esperado in (('00/1234', '001234'), ('99/123456', '99123456')):
+            with self.subTest(crp=crp):
+                form = ProfissionalFormCadastro(self.dados(crp=crp))
+                self.assertTrue(form.is_valid(), form.errors)
+                self.assertEqual(form.cleaned_data['crp'], esperado)
+
     def test_botao_tem_texto(self):
         self.assertContains(self.client.get(reverse('cadastroProfissional')), '>Cadastrar</button>')
 
@@ -710,6 +729,22 @@ class CadastroProfissionalTests(TestCase):
                 form = ProfissionalFormCadastro(self.dados(crp=crp))
                 self.assertFalse(form.is_valid())
                 self.assertIn('crp', form.errors)
+
+    def test_mensagem_de_crp_invalido_e_exibida_no_cadastro(self):
+        response = self.client.post(
+            reverse('cadastroProfissional'),
+            self.dados(crp='02/123'),
+        )
+        self.assertContains(
+            response,
+            'Informe um CRP válido: região (2 dígitos) e registro (4 a 6 dígitos).',
+        )
+
+    def test_formulario_de_modelo_rejeita_crp_forado_formato(self):
+        FormularioProfissional = modelform_factory(Profissional, fields=('crp',))
+        form = FormularioProfissional(data={'crp': 'abc'})
+        self.assertFalse(form.is_valid())
+        self.assertIn('crp', form.errors)
 
     def test_senha_diferente_fraca_ou_igual_ao_email(self):
         casos = (
@@ -738,6 +773,44 @@ class CadastroProfissionalTests(TestCase):
             form.save()
         self.assertEqual(list(contexto.exception.message_dict), ['crp'])
         self.assertFalse(get_user_model().objects.filter(username='carla@example.com').exists())
+
+
+class NormalizarCrpsMigrationTests(TestCase):
+    def executar_migracao(self):
+        migration = import_module('agenda.migrations.0012_normalizar_validar_crp')
+        migration.normalizar_crps(
+            django_apps,
+            SimpleNamespace(connection=connection),
+        )
+
+    def test_normaliza_crps_legados_removendo_caracteres_nao_numericos(self):
+        profissional = criar_profissional('legado', '0A2 / 123-45')
+
+        self.executar_migracao()
+
+        profissional.refresh_from_db()
+        self.assertEqual(profissional.crp, '0212345')
+
+    def test_migracao_falha_sem_alterar_dados_quando_cria_duplicidade(self):
+        legado = criar_profissional('legado', '02/12345')
+        atual = criar_profissional('atual', '0212345')
+
+        with self.assertRaisesRegex(RuntimeError, 'duplicados'):
+            self.executar_migracao()
+
+        legado.refresh_from_db()
+        atual.refresh_from_db()
+        self.assertEqual(legado.crp, '02/12345')
+        self.assertEqual(atual.crp, '0212345')
+
+    def test_migracao_falha_sem_alterar_dados_quando_tamanho_fica_invalido(self):
+        profissional = criar_profissional('invalido', '02/123')
+
+        with self.assertRaisesRegex(RuntimeError, 'inválidos'):
+            self.executar_migracao()
+
+        profissional.refresh_from_db()
+        self.assertEqual(profissional.crp, '02/123')
 
 
 class LoginTests(TestCase):
