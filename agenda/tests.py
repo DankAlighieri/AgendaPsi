@@ -656,9 +656,20 @@ class AgendamentoTests(TestCase):
         horario = criar_horario_individual(
             profissional=self.profissional, data=datetime(2027, 3, 2).date(), hora=time(9),
         )
-        response = self.client.get(reverse('agendaProfissional'))
+        response = self.client.get(reverse('agendaProfissional'), {'semana': '2027-03-02'})
         self.assertIn(horario, response.context['horarios'])
         self.assertIn(horario, ConsultaForm(profissional=self.profissional).fields['agenda'].queryset)
+
+    def test_agenda_agrupa_horarios_pelo_dia_local(self):
+        # 22h em São Paulo já é o dia seguinte em UTC.
+        horario = criar_horario_individual(
+            profissional=self.profissional, data=datetime(2026, 10, 28).date(), hora=time(22),
+        )
+        response = self.client.get(reverse('agendaProfissional'), {'semana': '2026-10-28'})
+        dia = next(d for d in response.context['dias'] if horario in d['horarios'])
+        self.assertEqual(dia['data'], datetime(2026, 10, 28).date())
+        self.assertEqual(dia['livres'], len(dia['horarios']))
+        self.assertEqual(dia['ocupados'], 0)
 
 
 SENHA_TESTE = 'Zx9!kLmQ2#vT'
