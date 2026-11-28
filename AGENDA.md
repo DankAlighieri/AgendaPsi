@@ -41,8 +41,13 @@ dos dados vem sempre da sessão (`request.profissional`). Nenhuma URL ou
 formulário aceita `profissional_id`.
 
 O e-mail e o telefone podem ser alterados em `/updatePerfil`; o e-mail de login
-acompanha a mudança. O CRP não é editável e é salvo só com dígitos: 2 da região
-mais 4 a 6 do registro.
+acompanha a mudança. O CRP não é editável. No cadastro, todo caractere que não
+for dígito é removido; o resultado precisa ter 2 dígitos de região e 4 a 6 de
+registro. A região aceita qualquer valor de dois dígitos.
+
+A migração `0012` aplica a mesma normalização aos CRPs antigos. Se o resultado
+ficar com tamanho inválido ou gerar duplicidade, a migração para e informa os
+IDs que precisam ser corrigidos antes de continuar.
 
 Toda página nova com dados do profissional precisa de um teste de acesso
 cruzado: criar dois profissionais com `User` e verificar que um não lê nem
