@@ -1,6 +1,6 @@
 from uuid import uuid4
 from django.http import HttpResponseBadRequest
-from .forms import ConsultaForm, HorarioIndividualForm, HorariosLoteForm, LoginForm, ProfissionalFormCadastro, PacienteFormCadastro, ProfissionalFormUpdate
+from .forms import ConsultaForm, HorarioIndividualForm, HorariosLoteForm, LoginForm, ProfissionalFormCadastro, PacienteFormCadastro, ProfissionalFormUpdate,TratamentoFormCadastro
 from .models import Consulta
 from .services import agendar_consulta, criar_horario_individual, criar_horarios_lote, horarios_futuros
 from .decorators import profissional_required
@@ -47,6 +47,20 @@ def cadastroProfissional(req):
         "link_texto": "Voltar à agenda",
         "texto_botao": "Cadastrar",
         })
+
+@profissional_required
+def cadastroTratamento(req):
+    form = TratamentoFormCadastro(
+        req.POST if req.method == "POST" else None,
+        profissional=req.profissional,
+    )
+
+    if req.method == "POST" and form.is_valid():
+        form.save()
+        messages.success(req, "Tratamento cadastrado")
+        return redirect("cadastroTratamento")
+
+    return render(req, "cadastro.html", {"form": form})
 
 def loginProfissional(req):
     destino = req.POST.get("next") or req.GET.get("next") or ""
