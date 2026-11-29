@@ -1,8 +1,9 @@
+from datetime import timedelta
 from uuid import uuid4
 from django.http import HttpResponseBadRequest
-from .forms import ConsultaForm, HorarioIndividualForm, HorariosLoteForm, LoginForm, ProfissionalFormCadastro, PacienteFormCadastro, ProfissionalFormUpdate,PacienteFormUpdate
+from .forms import ConsultaForm, HorarioIndividualForm, HorariosLoteForm, LoginForm, ProfissionalFormCadastro, PacienteFormCadastro, ProfissionalFormUpdate,TratamentoFormCadastro,PacienteFormUpdate
 from .models import Consulta
-from .services import agendar_consulta, criar_horario_individual, criar_horarios_lote, horarios_futuros
+from .services import agendar_consulta, criar_horario_individual, criar_horarios_lote, horarios_futuros, intervalo_semana, agrupar_por_dia
 from .decorators import profissional_required
 from django.core.exceptions import ValidationError
 from django.shortcuts import get_object_or_404, render, redirect
@@ -14,12 +15,23 @@ from django.views.decorators.http import require_POST
 
 def _renderizar_agenda(req):
     profissional = req.profissional
+    segunda, inicio, fim = intervalo_semana(req.GET.get('semana'))
+    horarios = list(horarios_futuros(profissional).filter(
+        data_hora__gte=inicio, data_hora__lt=fim
+    ))
+
     return render(req, 'agenda.html', {
         'profissional': profissional,
-        'horarios': horarios_futuros(profissional),
-        'consultas': Consulta.objects.filter(
-            paciente__profissional=profissional
+        'horarios': horarios,
+        'dias': agrupar_por_dia(horarios),
+        'consultas':Consulta.objects.filter(
+            paciente__profissional=profissional,
+            data_hora__gte=inicio, data_hora__lt=fim,
         ).select_related('paciente').order_by('data_hora'),
+        'inicio_semana': segunda,
+        'fim_semana': segunda + timedelta(days=6),
+        'semana_anterior': segunda - timedelta(weeks=1),
+        'proxima_semana': segunda + timedelta(weeks=1),
     })
 
 @profissional_required
@@ -47,6 +59,20 @@ def cadastroProfissional(req):
         "link_texto": "Voltar à agenda",
         "texto_botao": "Cadastrar",
         })
+
+@profissional_required
+def cadastroTratamento(req):
+    form = TratamentoFormCadastro(
+        req.POST if req.method == "POST" else None,
+        profissional=req.profissional,
+    )
+
+    if req.method == "POST" and form.is_valid():
+        form.save()
+        messages.success(req, "Tratamento cadastrado")
+        return redirect("cadastroTratamento")
+
+    return render(req, "cadastro.html", {"form": form})
 
 def loginProfissional(req):
     destino = req.POST.get("next") or req.GET.get("next") or ""
