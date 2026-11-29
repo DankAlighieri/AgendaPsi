@@ -1,4 +1,4 @@
-from datetime import datetime, time, timedelta
+import datetime as datetime_
 from io import StringIO
 from unittest.mock import patch
 from uuid import uuid4
@@ -27,8 +27,9 @@ from .forms import (
     PacienteFormUpdate,
     ProfissionalFormCadastro,
     ProfissionalFormUpdate,
+    TratamentoFormCadastro
 )
-from .models import Agenda, Consulta, Paciente, Profissional
+from .models import Agenda, Consulta, Paciente, Profissional, Tratamento
 from .services import agendar_consulta, horarios_padrao
 from agenda.models import Paciente
 from agenda.views import cadastroPaciente
@@ -214,6 +215,150 @@ class CadastroPacienteViewTest(TestCase):
 
     
             
+class TratamentoFormCadastroTest(TestCase):
+    def setUp(self):
+        user = get_user_model().objects.create_user(
+            username="ana@example.com",
+            password="senha123",
+        )
+        self.profissional = Profissional.objects.create(
+            user=user,
+            nome="Ana",
+            email="ana@example.com",
+            telefone="111",
+            crp="123",
+        )
+        self.paciente = Paciente.objects.create(
+            profissional=self.profissional,
+            nome="Cliente",
+            telefone="333",
+        )
+
+    def test_campos_do_formulario_de_tratamento(self):
+        form = TratamentoFormCadastro(profissional=self.profissional)
+
+        self.assertEqual(
+            list(form.fields),
+            [
+                "paciente",
+                "data_inicio",
+                "data_fim_prevista",
+                "frequencia",
+                "objetivo",
+            ],
+        )
+        self.assertQuerySetEqual(form.fields["paciente"].queryset, [self.paciente])
+
+    def test_formulario_valida_datas_do_tratamento(self):
+        form = TratamentoFormCadastro(data={
+            "paciente": self.paciente.pk,
+            "data_inicio": "2026-11-27",
+            "data_fim_prevista": "2026-11-20",
+            "frequencia": Tratamento.Frequencia.SEMANAL,
+            "objetivo": "Reduzir sintomas",
+        })
+
+        self.assertFalse(form.is_valid())
+        self.assertIn("data_fim_prevista", form.errors)
+
+class CadastroTratamentoViewTest(TestCase):
+    def setUp(self):
+        User = get_user_model()
+        self.user = User.objects.create_user(
+            username="ana@example.com",
+            password="senha123",
+        )
+        self.profissional = Profissional.objects.create(
+            user=self.user,
+            nome="Ana",
+            email="ana@example.com",
+            telefone="111",
+            crp="123",
+        )
+        self.paciente = Paciente.objects.create(
+            profissional=self.profissional,
+            nome="Cliente",
+            telefone="333",
+        )
+        outro_user = User.objects.create_user(
+            username="bruno@example.com",
+            password="senha123",
+        )
+        self.outro_profissional = Profissional.objects.create(
+            user=outro_user,
+            nome="Bruno",
+            email="bruno@example.com",
+            telefone="222",
+            crp="456",
+        )
+        self.outro_paciente = Paciente.objects.create(
+            profissional=self.outro_profissional,
+            nome="Outro cliente",
+            telefone="444",
+        )
+        self.client.force_login(self.user)
+
+    def test_acesso_sem_login_redireciona_para_login(self):
+        self.client.logout()
+
+        response = self.client.get(reverse("cadastroTratamento"))
+
+        self.assertRedirects(
+            response,
+            f"{reverse('login')}?next={reverse('cadastroTratamento')}",
+        )
+
+    def test_get_lista_apenas_pacientes_do_profissional_logado(self):
+        response = self.client.get(reverse("cadastroTratamento"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, "cadastro.html")
+        form = response.context["form"]
+        self.assertQuerySetEqual(
+            form.fields["paciente"].queryset,
+            [self.paciente],
+        )
+
+    def test_cadastra_tratamento_com_dados_validos(self):
+        response = self.client.post(reverse("cadastroTratamento"), {
+            "paciente": self.paciente.pk,
+            "data_inicio": "2026-11-27",
+            "data_fim_prevista": "2027-05-27",
+            "frequencia": Tratamento.Frequencia.SEMANAL,
+            "objetivo": "Reduzir sintomas",
+        })
+
+        self.assertRedirects(response, reverse("cadastroTratamento"))
+        tratamento = Tratamento.objects.get()
+        self.assertEqual(tratamento.paciente, self.paciente)
+        self.assertEqual(tratamento.frequencia, Tratamento.Frequencia.SEMANAL)
+        self.assertEqual(tratamento.objetivo, "Reduzir sintomas")
+
+    def test_nao_cadastra_tratamento_com_data_fim_anterior(self):
+        response = self.client.post(reverse("cadastroTratamento"), {
+            "paciente": self.paciente.pk,
+            "data_inicio": "2026-11-27",
+            "data_fim_prevista": "2026-11-20",
+            "frequencia": Tratamento.Frequencia.SEMANAL,
+            "objetivo": "Reduzir sintomas",
+        })
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("data_fim_prevista", response.context["form"].errors)
+        self.assertFalse(Tratamento.objects.exists())
+
+    def test_nao_cadastra_tratamento_para_paciente_de_outro_profissional(self):
+        response = self.client.post(reverse("cadastroTratamento"), {
+            "paciente": self.outro_paciente.pk,
+            "data_inicio": "2026-11-27",
+            "data_fim_prevista": "2027-05-27",
+            "frequencia": Tratamento.Frequencia.SEMANAL,
+            "objetivo": "Reduzir sintomas",
+        })
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("paciente", response.context["form"].errors)
+        self.assertFalse(Tratamento.objects.exists())
 
     
     
@@ -221,7 +366,7 @@ class CadastroPacienteViewTest(TestCase):
 class AgendamentoTests(TestCase):
     def setUp(self):
         relogio = patch('django.utils.timezone.now', return_value=timezone.make_aware(
-            datetime(2026, 10, 26, 7)
+            datetime_.datetime(2026, 10, 26, 7)
         ))
         relogio.start()
         self.addCleanup(relogio.stop)
@@ -248,7 +393,7 @@ class AgendamentoTests(TestCase):
         )
         self.horario = Agenda.objects.create(
             profissional=self.profissional,
-            data_hora=timezone.localtime(timezone.now() + timedelta(days=1)).replace(
+            data_hora=timezone.localtime(timezone.now() + datetime_.timedelta(days=1)).replace(
                 hour=8, minute=0, second=0, microsecond=0
             ),
         )
@@ -261,7 +406,7 @@ class AgendamentoTests(TestCase):
 
     def test_formulario_lista_apenas_clientes_e_horarios_livres_do_profissional(self):
         passado = Agenda.objects.create(
-            profissional=self.profissional, data_hora=timezone.now() - timedelta(days=1)
+            profissional=self.profissional, data_hora=timezone.now() - datetime_.timedelta(days=1)
         )
         externo = Agenda.objects.create(
             profissional=self.outro, data_hora=self.horario.data_hora
@@ -338,7 +483,7 @@ class AgendamentoTests(TestCase):
         self.assertEqual(Consulta.objects.count(), 2)
 
     def test_servico_rejeita_horario_passado(self):
-        self.horario.data_hora = timezone.now() - timedelta(days=1)
+        self.horario.data_hora = timezone.now() - datetime_.timedelta(days=1)
         self.horario.save()
         with self.assertRaises(ValidationError):
             self.reservar()
@@ -394,20 +539,20 @@ class AgendamentoTests(TestCase):
             self.assertIn(local.hour, (8, 9, 10, 11, 14, 15, 16, 17))
             self.assertEqual((local.minute, local.second, local.microsecond), (0, 0, 0))
             self.assertGreater(horario.data_hora, timezone.now())
-            self.assertLess(local.date(), timezone.localdate() + timedelta(days=30))
+            self.assertLess(local.date(), timezone.localdate() + datetime_.timedelta(days=30))
         hoje = [timezone.localtime(h.data_hora).hour for h in horarios if timezone.localdate(h.data_hora) == timezone.localdate()]
         self.assertEqual(hoje, [8, 9, 10, 11, 14, 15, 16, 17])
 
     def test_horarios_passados_de_hoje_nao_aparecem(self):
-        with patch('django.utils.timezone.now', return_value=timezone.make_aware(datetime(2026, 10, 26, 10, 30))):
+        with patch('django.utils.timezone.now', return_value=timezone.make_aware(datetime_.datetime(2026, 10, 26, 10, 30))):
             horarios = horarios_padrao(self.profissional)
             hoje = [timezone.localtime(h.data_hora).hour for h in horarios if timezone.localdate(h.data_hora) == timezone.localdate()]
             self.assertEqual(hoje, [11, 14, 15, 16, 17])
 
     def test_horario_manual_fora_da_grade_pode_ser_agendado(self):
-        for data in [datetime(2026, 10, 27, 12), datetime(2026, 10, 27, 13),
-                     datetime(2026, 10, 27, 18), datetime(2026, 10, 27, 8, 30),
-                     datetime(2026, 10, 31, 8), datetime(2026, 11, 1, 8)]:
+        for data in [datetime_.datetime(2026, 10, 27, 12), datetime_.datetime(2026, 10, 27, 13),
+                     datetime_.datetime(2026, 10, 27, 18), datetime_.datetime(2026, 10, 27, 8, 30),
+                     datetime_.datetime(2026, 10, 31, 8), datetime_.datetime(2026, 11, 1, 8)]:
             with self.subTest(data=data):
                 horario = Agenda.objects.create(profissional=self.profissional, data_hora=timezone.make_aware(data))
                 form = ConsultaForm(
@@ -454,12 +599,12 @@ class AgendamentoTests(TestCase):
                 profissional=self.profissional,
                 data_inicio=timezone.localdate(),
                 dia_semana=0,
-                hora=datetime.min.time(),
+                hora=datetime_.datetime.min.time(),
                 semanas=MAX_SEMANAS_LOTE + 1,
                 chave_idempotencia='9c43d2c8-fcb8-4ed1-af6b-4495e1d239ca',
             )
 
-    def lote(self, hora=time(14), semanas=8, chave=None):
+    def lote(self, hora=datetime_.time(14), semanas=8, chave=None):
         return criar_horarios_lote(
             profissional=self.profissional,
             data_inicio=timezone.localdate(),
@@ -481,7 +626,7 @@ class AgendamentoTests(TestCase):
     def test_lote_com_conflito_manual_nao_cria_nem_altera_nada(self):
         horarios_padrao(self.profissional)
         criar_horario_individual(
-            profissional=self.profissional, data=datetime(2026, 11, 3).date(), hora=time(14),
+            profissional=self.profissional, data=datetime_.datetime(2026, 11, 3).date(), hora=datetime_.time(14),
         )
         antes = list(self.profissional.agenda.values_list('pk', 'automatico'))
         with self.assertRaisesMessage(ValidationError, '03/11/2026 14:00'):
@@ -499,8 +644,8 @@ class AgendamentoTests(TestCase):
         horarios_padrao(self.profissional)
         dados = {
             'profissional': self.profissional,
-            'data': datetime(2026, 10, 28).date(),
-            'hora': time(9),
+            'data': datetime_.datetime(2026, 10, 28).date(),
+            'hora': datetime_.time(9),
         }
         quantidade = self.profissional.agenda.count()
         self.assertFalse(criar_horario_individual(**dados).automatico)
@@ -510,17 +655,28 @@ class AgendamentoTests(TestCase):
 
     def test_cadastro_aceita_qualquer_dia_e_hora_futuros(self):
         criar_horario_individual(
-            profissional=self.profissional, data=datetime(2026, 10, 31).date(), hora=time(12, 30),
+            profissional=self.profissional, data=datetime_.datetime(2026, 10, 31).date(), hora=datetime_.time(12, 30),
         )
-        self.assertEqual(self.lote(hora=time(20), semanas=2), 2)
+        self.assertEqual(self.lote(hora=datetime_.time(20), semanas=2), 2)
 
     def test_horario_alem_de_trinta_dias_aparece_na_agenda_e_no_formulario(self):
         horario = criar_horario_individual(
-            profissional=self.profissional, data=datetime(2027, 3, 2).date(), hora=time(9),
+            profissional=self.profissional, data=datetime_.datetime(2027, 3, 2).date(), hora=datetime_.time(9),
         )
-        response = self.client.get(reverse('agendaProfissional'))
+        response = self.client.get(reverse('agendaProfissional'), {'semana': '2027-03-02'})
         self.assertIn(horario, response.context['horarios'])
         self.assertIn(horario, ConsultaForm(profissional=self.profissional).fields['agenda'].queryset)
+
+    def test_agenda_agrupa_horarios_pelo_dia_local(self):
+        # 22h em São Paulo já é o dia seguinte em UTC.
+        horario = criar_horario_individual(
+            profissional=self.profissional, data=datetime_.datetime(2026, 10, 28).date(), hora=datetime_.time(22),
+        )
+        response = self.client.get(reverse('agendaProfissional'), {'semana': '2026-10-28'})
+        dia = next(d for d in response.context['dias'] if horario in d['horarios'])
+        self.assertEqual(dia['data'], datetime_.datetime(2026, 10, 28).date())
+        self.assertEqual(dia['livres'], len(dia['horarios']))
+        self.assertEqual(dia['ocupados'], 0)
 
 
 SENHA_TESTE = 'Zx9!kLmQ2#vT'
@@ -671,7 +827,7 @@ class IsolamentoTests(TestCase):
             profissional=self.bruno, nome='Paciente Sigiloso', telefone='87988887777',
         )
         self.horario_bruno = Agenda.objects.create(
-            profissional=self.bruno, data_hora=timezone.now() + timedelta(days=60),
+            profissional=self.bruno, data_hora=timezone.now() + datetime_.timedelta(days=60),
         )
         Consulta.objects.create(
             paciente=self.paciente_bruno, agenda=self.horario_bruno,
@@ -718,7 +874,7 @@ class PacienteOpcionaisTests(TestCase):
                 self.assertIn('telefone', form.errors)
         form = PacienteFormCadastro({
             'nome': 'P', 'telefone': '87999999999',
-            'data_nascimento': timezone.localdate() + timedelta(days=1),
+            'data_nascimento': timezone.localdate() + datetime_.timedelta(days=1),
         })
         self.assertFalse(form.is_valid())
         self.assertIn('data_nascimento', form.errors)
