@@ -21,7 +21,13 @@ from .services import (
     horarios_padrao,
 )
 from .models import Profissional, Paciente
-from .forms import ConsultaForm,PacienteFormCadastro, ProfissionalFormCadastro, ProfissionalFormUpdate
+from .forms import (
+    ConsultaForm,
+    PacienteFormCadastro,
+    PacienteFormUpdate,
+    ProfissionalFormCadastro,
+    ProfissionalFormUpdate,
+)
 from .models import Agenda, Consulta, Paciente, Profissional
 from .services import agendar_consulta, horarios_padrao
 from agenda.models import Paciente
@@ -716,6 +722,131 @@ class PacienteOpcionaisTests(TestCase):
         })
         self.assertFalse(form.is_valid())
         self.assertIn('data_nascimento', form.errors)
+
+
+class PacienteFormUpdateTests(TestCase):
+    def setUp(self):
+        self.profissional = criar_profissional('ana', '0211111')
+        self.paciente = Paciente.objects.create(
+            profissional=self.profissional,
+            nome='Paciente inicial',
+            telefone='87999990001',
+        )
+
+    def dados_validos(self, **extras):
+        return {
+            'data_nascimento': '2000-05-10',
+            'cpf': '',
+            'nome': 'Paciente atualizado',
+            'telefone': '(87) 98888-7777',
+            'email': 'PACIENTE@EXAMPLE.COM',
+            **extras,
+        }
+
+    def test_atualiza_instancia_e_normaliza_dados(self):
+        form = PacienteFormUpdate(
+            self.dados_validos(),
+            instance=self.paciente,
+        )
+
+        self.assertTrue(form.is_valid(), form.errors)
+        paciente = form.save()
+
+        self.assertEqual(paciente.pk, self.paciente.pk)
+        paciente.refresh_from_db()
+        self.assertEqual(paciente.nome, 'Paciente atualizado')
+        self.assertEqual(paciente.telefone, '87988887777')
+        self.assertEqual(paciente.email, 'paciente@example.com')
+
+    def test_email_opcional_vazio_e_aceito_com_outro_paciente_sem_email(self):
+        Paciente.objects.create(
+            profissional=self.profissional,
+            nome='Outro paciente',
+            telefone='87999990002',
+        )
+        form = PacienteFormUpdate(
+            self.dados_validos(email=''),
+            instance=self.paciente,
+        )
+
+        self.assertTrue(form.is_valid(), form.errors)
+
+
+class PacienteUpdateViewTests(TestCase):
+    def setUp(self):
+        self.profissional = criar_profissional('ana', '0211111')
+        self.outro_profissional = criar_profissional('bruno', '0222222')
+        self.paciente = Paciente.objects.create(
+            profissional=self.profissional,
+            nome='Paciente inicial',
+            telefone='87999990001',
+        )
+        self.paciente_de_outro_profissional = Paciente.objects.create(
+            profissional=self.outro_profissional,
+            nome='Paciente de outro profissional',
+            telefone='87999990002',
+        )
+        self.client.force_login(self.profissional.user)
+
+    def url(self, paciente=None):
+        paciente = paciente or self.paciente
+        return reverse('pacienteUpdate', args=[paciente.pk])
+
+    def dados_validos(self, **extras):
+        return {
+            'data_nascimento': '2000-05-10',
+            'cpf': '',
+            'nome': 'Paciente atualizado',
+            'telefone': '(87) 98888-7777',
+            'email': 'paciente@example.com',
+            **extras,
+        }
+
+    def test_get_carrega_paciente_no_formulario(self):
+        response = self.client.get(self.url())
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.context['form'].instance.pk,
+            self.paciente.pk,
+        )
+        self.assertEqual(response.context['form']['nome'].value(), 'Paciente inicial')
+
+    def test_post_atualiza_o_paciente_existente(self):
+        response = self.client.post(self.url(), self.dados_validos())
+
+        self.assertRedirects(response, reverse('cadastroPaciente'))
+        self.assertEqual(Paciente.objects.count(), 2)
+        self.paciente.refresh_from_db()
+        self.assertEqual(self.paciente.nome, 'Paciente atualizado')
+        self.assertEqual(self.paciente.telefone, '87988887777')
+        self.assertEqual(self.paciente.profissional, self.profissional)
+
+    def test_post_invalido_nao_altera_o_paciente(self):
+        response = self.client.post(
+            self.url(),
+            self.dados_validos(telefone='inválido'),
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('telefone', response.context['form'].errors)
+        self.paciente.refresh_from_db()
+        self.assertEqual(self.paciente.nome, 'Paciente inicial')
+
+    def test_nao_acessa_paciente_de_outro_profissional(self):
+        response = self.client.get(self.url(self.paciente_de_outro_profissional))
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_acesso_sem_login_redireciona_para_login(self):
+        self.client.logout()
+
+        response = self.client.get(self.url())
+
+        self.assertRedirects(
+            response,
+            f"{reverse('login')}?next={self.url()}",
+        )
 
 
 class CargaDeDadosTests(TestCase):
