@@ -1,5 +1,6 @@
-from datetime import datetime, timezone as datetime_timezone
+from datetime import date, datetime, timezone as datetime_timezone
 from hashlib import sha256
+from itertools import groupby
 from zoneinfo import ZoneInfo
 from django.db import IntegrityError, transaction
 from django.db.models import Exists, OuterRef
@@ -50,6 +51,42 @@ def horarios_futuros(profissional):
     ).annotate(
         reservado=Exists(consultas_ativas)
     ).order_by('data_hora')
+
+
+def intervalo_semana(valor):
+    hoje = timezone.localdate()
+    try:
+        dia = date.fromisoformat(valor)
+    except (TypeError, ValueError):
+        dia = hoje
+
+    if abs((dia - hoje).days) > 730:
+        dia = hoje
+
+    segunda = dia - timedelta(days=dia.weekday())
+    inicio = timezone.make_aware(datetime.combine(segunda, time.min))
+    fim = timezone.make_aware(
+        datetime.combine(segunda + timedelta(weeks=1), time.min)
+    )
+    return segunda, inicio, fim
+
+
+def agrupar_por_dia(horarios):
+    """Agrupa horários, já ordenados e anotados com `reservado`, por dia local."""
+    dias = []
+    # O banco devolve em UTC: o dia precisa ser o do fuso de São Paulo.
+    for data, grupo in groupby(
+        horarios, key=lambda horario: timezone.localdate(horario.data_hora)
+    ):
+        do_dia = list(grupo)
+        ocupados = sum(horario.reservado for horario in do_dia)
+        dias.append({
+            'data': data,
+            'horarios': do_dia,
+            'livres': len(do_dia) - ocupados,
+            'ocupados': ocupados,
+        })
+    return dias
 
 
 def agendar_consulta(*, profissional, paciente, horario):

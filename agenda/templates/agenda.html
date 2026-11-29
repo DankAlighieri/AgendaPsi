@@ -4,21 +4,31 @@
 <h1>Agenda de {{ profissional.nome }}</h1>
 <p>A grade padrão oferece os próximos 30 dias, de segunda a sexta, das 8h às 12h e das 14h às 18h. Horários cadastrados por você aparecem em qualquer dia e hora.</p>
 <p>Horários no fuso de São Paulo. Selecione <strong>Cadastrar nova consulta</strong> para reservar.</p>
+<p>
+    <a href="?semana={{ semana_anterior|date:'Y-m-d' }}">&larr; Semana anterior</a>
+    <strong>{{ inicio_semana|date:'d/m/Y' }} a {{ fim_semana|date:'d/m/Y' }}</strong>
+    <a href="?semana={{ proxima_semana|date:'Y-m-d' }}">Próxima semana &rarr;</a>
+    | <a href="?">Semana atual</a>
+</p>
 <h2>Horários da agenda</h2>
-<div class="table-scroll">
-<table>
-    <thead><tr><th>Data</th><th>Horário</th><th>Disponibilidade</th></tr></thead>
-    <tbody>
-    {% for horario in horarios %}
-    <tr>
-        <td>{{ horario.data_hora|date:'d/m/Y' }}</td>
-        <td>{{ horario.data_hora|date:'H:i' }}</td>
-        <td>{% if horario.reservado %}<span class="ocupado">Ocupado</span>{% else %}<span class="disponivel">Livre</span>{% endif %}</td>
-    </tr>
-    {% empty %}<tr><td colspan="3">Nenhum horário cadastrado.</td></tr>{% endfor %}
-    </tbody>
-</table>
-</div>
+{% for dia in dias %}
+<details class="dia"{% if forloop.first %} open{% endif %}>
+    <summary>
+        <strong>{{ dia.data|date:'l, d/m' }}</strong>
+        <span class="resumo">{{ dia.livres }} livre{{ dia.livres|pluralize }} · {{ dia.ocupados }} ocupado{{ dia.ocupados|pluralize }}</span>
+    </summary>
+    <ul class="horarios">
+    {% for horario in dia.horarios %}
+        <li class="horario {% if horario.reservado %}ocupado{% else %}livre{% endif %}">
+            <strong>{{ horario.data_hora|date:'H:i' }}</strong>
+            <small>{% if horario.reservado %}Ocupado{% else %}Livre{% endif %}</small>
+        </li>
+    {% endfor %}
+    </ul>
+</details>
+{% empty %}
+<p>Nenhum horário nesta semana.</p>
+{% endfor %}
 <h2>Consultas</h2>
 <div class="table-scroll">
 <table>
@@ -26,7 +36,7 @@
     <tbody>
     {% for consulta in consultas %}
     <tr><td>{{ consulta.paciente.nome }}</td><td>{{ consulta.data_hora|date:'d/m/Y H:i' }}</td><td>{{ consulta.get_status_display }}</td></tr>
-    {% empty %}<tr><td colspan="3">Nenhuma consulta cadastrada.</td></tr>{% endfor %}
+    {% empty %}<tr><td colspan="3">Nenhuma consulta nesta semana.</td></tr>{% endfor %}
     </tbody>
 </table>
 </div>
