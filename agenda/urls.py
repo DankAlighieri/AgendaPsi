@@ -6,5 +6,6 @@ urlpatterns = [
     path('consultas/nova/', views.cadastro_consulta, name='cadastroConsulta'),
     path('agenda/horarios/', views.gerenciar_horarios,name='gerenciarHorarios'),
     path('cadastroPaciente', views.cadastroPaciente, name='cadastroPaciente'),
+    path('pacientes/<int:paciente_id>/editar/', views.pacienteUpdate, name='pacienteUpdate'),
     path('updatePerfil', views.updatePerfilProfissional, name='updatePerfilProfissional')
 ]

@@ -1,11 +1,11 @@
 from uuid import uuid4
 from django.http import HttpResponseBadRequest
-from .forms import ConsultaForm, HorarioIndividualForm, HorariosLoteForm, LoginForm, ProfissionalFormCadastro, PacienteFormCadastro, ProfissionalFormUpdate
+from .forms import ConsultaForm, HorarioIndividualForm, HorariosLoteForm, LoginForm, ProfissionalFormCadastro, PacienteFormCadastro, ProfissionalFormUpdate,PacienteFormUpdate
 from .models import Consulta
 from .services import agendar_consulta, criar_horario_individual, criar_horarios_lote, horarios_futuros
 from .decorators import profissional_required
 from django.core.exceptions import ValidationError
-from django.shortcuts import render, redirect
+from django.shortcuts import get_object_or_404, render, redirect
 from django.contrib import messages
 from django.contrib.auth import authenticate, login, logout
 from django.utils.http import url_has_allowed_host_and_scheme
@@ -120,6 +120,26 @@ def cadastroPaciente(req):
             "link_texto": "Voltar à agenda",
             "texto_botao": "Salvar",
         })
+@profissional_required
+def pacienteUpdate(req,paciente_id):
+
+    paciente = get_object_or_404(
+        req.profissional.pacientes, id=paciente_id, profissional=req.profissional
+    )
+    form = PacienteFormUpdate(
+                req.POST if req.method == "POST" else None,
+                instance=paciente
+    )
+
+    if req.method == "POST" and form.is_valid():
+        try:
+            form.save()
+            messages.success(req, "Paciente atualizado")
+            return redirect("cadastroPaciente")
+        except ValidationError as exc:
+            form.add_error(None, exc)
+
+    return render(req, "cadastro.html", {"form": form})
 
 @profissional_required
 def agenda_profissional(req):
