@@ -1,3 +1,4 @@
+import threading
 from datetime import datetime, time, timedelta
 from io import StringIO
 from unittest.mock import patch
@@ -6,29 +7,52 @@ from uuid import uuid4
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.core.management import call_command
-from django.db import IntegrityError, transaction
-from django.test import TestCase
+from django.db import IntegrityError, connection, transaction
+from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.urls import reverse
 from django.utils import timezone
 
-from .forms import ConsultaForm, HorariosLoteForm
-from .models import Agenda, Consulta, Paciente, Profissional
+from .forms import (
+    ConsultaForm,
+    HorariosLoteForm,
+    PacienteFormCadastro,
+    ProfissionalFormCadastro,
+    ProfissionalFormUpdate,
+    TratamentoFormCadastro,
+)
+from .models import (
+    Agenda,
+    Consulta,
+    OutboxEvent,
+    Paciente,
+    Profissional,
+    RequisicaoIdempotente,
+    Tratamento,
+)
 from .services import (
     MAX_SEMANAS_LOTE,
+    ChaveIdempotenciaReutilizada,
+    ConflitoAgendamento,
     agendar_consulta,
     criar_horario_individual,
     criar_horarios_lote,
+    google_event_id_para,
     horarios_padrao,
 )
-from .models import Profissional, Paciente
-from .forms import ConsultaForm,PacienteFormCadastro, ProfissionalFormCadastro, ProfissionalFormUpdate,TratamentoFormCadastro
-from .models import Agenda, Consulta, Paciente, Profissional,Tratamento
-from .services import agendar_consulta, horarios_padrao
-from agenda.models import Paciente
-from agenda.views import cadastroPaciente
 
-from django.contrib.auth import get_user_model
 
+SENHA_TESTE = 'Zx9!kLmQ2#vT'
+
+
+def criar_profissional(apelido, crp):
+    """Cria um profissional com usuário, para testes com sessão."""
+    email = f'{apelido}@example.com'
+    user = get_user_model().objects.create_user(
+        username=email, email=email, password=SENHA_TESTE,
+    )
+    return Profissional.objects.create(
+        user=user, nome=apelido.title(), email=email, telefone='87999990000', crp=crp,
+    )
 
 
 class CadastroPacienteViewTest(TestCase):
@@ -49,7 +73,7 @@ class CadastroPacienteViewTest(TestCase):
             crp="123456"
         )
 
-        self.client.force_login(self.user)#forcando o login do usuário  
+        self.client.force_login(self.user)#forcando o login do usuário
 
     def test_acessar_pagina_cadastro(self):
         response = self.client.get(
@@ -206,8 +230,7 @@ class CadastroPacienteViewTest(TestCase):
         self.assertFalse(form.is_valid())
         self.assertIn("cpf", form.errors)
 
-    
-            
+
 class TratamentoFormCadastroTest(TestCase):
     def setUp(self):
         user = get_user_model().objects.create_user(
@@ -253,6 +276,7 @@ class TratamentoFormCadastroTest(TestCase):
 
         self.assertFalse(form.is_valid())
         self.assertIn("data_fim_prevista", form.errors)
+
 
 class CadastroTratamentoViewTest(TestCase):
     def setUp(self):
@@ -353,8 +377,6 @@ class CadastroTratamentoViewTest(TestCase):
         self.assertIn("paciente", response.context["form"].errors)
         self.assertFalse(Tratamento.objects.exists())
 
-    
-    
 
 class AgendamentoTests(TestCase):
     def setUp(self):
@@ -422,7 +444,11 @@ class AgendamentoTests(TestCase):
         consulta = Consulta.objects.get()
         self.assertEqual(consulta.agenda, self.horario)
         self.assertEqual(consulta.data_hora, self.horario.data_hora)
-        self.assertEqual(consulta.google_event_id, '')
+        self.assertEqual(consulta.status, Consulta.Status.AGENDADA)
+        self.assertEqual(consulta.google_event_id, google_event_id_para(consulta.pk))
+        self.assertEqual(
+            consulta.google_sync_status, Consulta.SyncStatusGoogleCalendar.PENDENTE
+        )
         self.assertTrue(self.horario.ocupado)
         form = ConsultaForm(profissional=self.profissional)
         self.assertNotIn(self.horario, form.fields['agenda'].queryset)
@@ -671,19 +697,252 @@ class AgendamentoTests(TestCase):
         self.assertEqual(dia['livres'], len(dia['horarios']))
         self.assertEqual(dia['ocupados'], 0)
 
+    # ---------- US11: outbox, estado de sincronização e google_event_id ----------
 
-SENHA_TESTE = 'Zx9!kLmQ2#vT'
+    def test_agendamento_grava_outbox_e_estado_pendente(self):
+        consulta = self.reservar()
+        consulta.refresh_from_db()
+        self.assertEqual(consulta.status, Consulta.Status.AGENDADA)
+        self.assertEqual(
+            consulta.google_sync_status, Consulta.SyncStatusGoogleCalendar.PENDENTE
+        )
+        self.assertEqual(consulta.google_event_id, google_event_id_para(consulta.pk))
+        evento = OutboxEvent.objects.get()
+        self.assertEqual(evento.consulta, consulta)
+        self.assertEqual(evento.tipo, OutboxEvent.Tipo.CREATE_EVENT)
+        self.assertEqual(evento.status, OutboxEvent.Status.PENDENTE)
+        self.assertEqual(evento.payload, {'google_event_id': consulta.google_event_id})
 
+    def test_google_event_id_e_deterministico_e_valido(self):
+        self.assertEqual(google_event_id_para(7), google_event_id_para(7))
+        self.assertNotEqual(google_event_id_para(7), google_event_id_para(8))
+        # Google exige de 5 a 1024 caracteres em base32hex (0-9, a-v).
+        self.assertRegex(google_event_id_para(7), r'^[0-9a-v]{5,1024}$')
 
-def criar_profissional(apelido, crp):
-    """Cria um profissional com usuário, para testes com sessão."""
-    email = f'{apelido}@example.com'
-    user = get_user_model().objects.create_user(
-        username=email, email=email, password=SENHA_TESTE,
-    )
-    return Profissional.objects.create(
-        user=user, nome=apelido.title(), email=email, telefone='87999990000', crp=crp,
-    )
+    def test_falha_ao_gravar_outbox_desfaz_a_consulta(self):
+        with patch.object(OutboxEvent, 'save', side_effect=RuntimeError('falha')):
+            with self.assertRaises(RuntimeError):
+                self.reservar()
+        self.assertFalse(Consulta.objects.exists())
+        self.assertFalse(self.horario.ocupado)
+
+    def test_conflito_nao_grava_outbox_nem_segunda_consulta(self):
+        self.reservar()
+        with self.assertRaises(ConflitoAgendamento):
+            self.reservar()
+        self.assertEqual(Consulta.objects.count(), 1)
+        self.assertEqual(OutboxEvent.objects.count(), 1)
+
+    def test_banco_impede_dois_create_event_para_a_mesma_consulta(self):
+        consulta = self.reservar()
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            OutboxEvent.objects.create(
+                tipo=OutboxEvent.Tipo.CREATE_EVENT, consulta=consulta
+            )
+
+    # ---------- RN02: horário ocupado, cancelado e corrida ----------
+
+    def test_horario_ocupado_levanta_conflito(self):
+        self.reservar()
+        with self.assertRaises(ConflitoAgendamento):
+            self.reservar()
+
+    def test_horario_com_consulta_cancelada_aceita_novo_agendamento(self):
+        primeira = self.reservar()
+        primeira.status = Consulta.Status.CANCELADA
+        primeira.save()
+        segunda = self.reservar()
+        self.assertNotEqual(primeira.pk, segunda.pk)
+        ativas = Consulta.objects.filter(agenda=self.horario).exclude(
+            status=Consulta.Status.CANCELADA
+        )
+        self.assertEqual(list(ativas), [segunda])
+        self.assertEqual(OutboxEvent.objects.count(), 2)
+
+    def test_corrida_simulada_vira_conflito_e_nao_erro_500(self):
+        # A checagem passou, mas o índice parcial do banco barra no INSERT.
+        with patch.object(Consulta, 'save', side_effect=IntegrityError('unique')):
+            with self.assertRaises(ConflitoAgendamento):
+                self.reservar()
+        self.assertFalse(OutboxEvent.objects.exists())
+
+    def test_corrida_simulada_com_chave_nao_consome_a_chave(self):
+        with patch.object(Consulta, 'save', side_effect=IntegrityError('unique')):
+            with self.assertRaises(ConflitoAgendamento):
+                agendar_consulta(
+                    profissional=self.profissional, paciente=self.paciente,
+                    horario=self.horario, chave_idempotencia=str(uuid4()),
+                )
+        self.assertFalse(RequisicaoIdempotente.objects.exists())
+
+    # ---------- RN03: data e hora herdadas do horário ----------
+
+    def test_data_hora_divergente_no_post_e_ignorada_ou_rejeitada(self):
+        divergente = self.horario.data_hora + timedelta(hours=3)
+        self.client.post(self.url, {
+            'paciente': self.paciente.pk,
+            'agenda': self.horario.pk,
+            'data_hora': divergente.isoformat(),
+        })
+        self.assertFalse(Consulta.objects.filter(data_hora=divergente).exists())
+        for consulta in Consulta.objects.all():
+            self.assertEqual(consulta.data_hora, self.horario.data_hora)
+
+    def test_modelo_rejeita_data_hora_diferente_da_agenda(self):
+        with self.assertRaises(ValidationError):
+            Consulta.objects.create(
+                paciente=self.paciente, agenda=self.horario,
+                data_hora=self.horario.data_hora + timedelta(hours=1),
+            )
+
+    # ---------- RN01: acesso cruzado ----------
+
+    def test_acesso_cruzado_pelo_servico(self):
+        horario_bruno = Agenda.objects.create(
+            profissional=self.outro, data_hora=self.horario.data_hora
+        )
+        with self.assertRaisesMessage(ValidationError, 'indisponível'):
+            agendar_consulta(
+                profissional=self.profissional, paciente=self.paciente,
+                horario=horario_bruno,
+            )
+        with self.assertRaisesMessage(ValidationError, 'cliente'):
+            agendar_consulta(
+                profissional=self.profissional, paciente=self.outro_paciente,
+                horario=self.horario,
+            )
+        self.assertFalse(Consulta.objects.exists())
+        self.assertFalse(OutboxEvent.objects.exists())
+
+    def test_acesso_cruzado_pela_view(self):
+        horario_bruno = Agenda.objects.create(
+            profissional=self.outro, data_hora=self.horario.data_hora
+        )
+        resposta = self.client.post(self.url, {
+            'paciente': self.outro_paciente.pk, 'agenda': self.horario.pk,
+        })
+        self.assertEqual(resposta.status_code, 200)
+        self.assertIn('paciente', resposta.context['form'].errors)
+        resposta = self.client.post(self.url, {
+            'paciente': self.paciente.pk, 'agenda': horario_bruno.pk,
+        })
+        self.assertEqual(resposta.status_code, 200)
+        self.assertIn('agenda', resposta.context['form'].errors)
+        self.assertFalse(Consulta.objects.exists())
+        self.assertFalse(OutboxEvent.objects.exists())
+
+    # ---------- Idempotência no serviço ----------
+
+    def test_mesma_chave_e_mesmo_corpo_devolvem_a_mesma_consulta(self):
+        chave = str(uuid4())
+        dados = dict(
+            profissional=self.profissional, paciente=self.paciente,
+            horario=self.horario, chave_idempotencia=chave,
+        )
+        primeira = agendar_consulta(**dados)
+        segunda = agendar_consulta(**dados)
+        self.assertEqual(primeira.pk, segunda.pk)
+        self.assertEqual(Consulta.objects.count(), 1)
+        self.assertEqual(OutboxEvent.objects.count(), 1)
+        self.assertEqual(RequisicaoIdempotente.objects.count(), 1)
+
+    def test_mesma_chave_com_corpo_diferente_e_rejeitada(self):
+        chave = str(uuid4())
+        outro_paciente_da_ana = Paciente.objects.create(
+            profissional=self.profissional, nome='Segundo', telefone='555',
+        )
+        agendar_consulta(
+            profissional=self.profissional, paciente=self.paciente,
+            horario=self.horario, chave_idempotencia=chave,
+        )
+        with self.assertRaises(ChaveIdempotenciaReutilizada):
+            agendar_consulta(
+                profissional=self.profissional, paciente=outro_paciente_da_ana,
+                horario=self.horario, chave_idempotencia=chave,
+            )
+        self.assertEqual(Consulta.objects.count(), 1)
+
+    def test_chave_e_isolada_por_profissional(self):
+        chave = str(uuid4())
+        externo = Agenda.objects.create(
+            profissional=self.outro, data_hora=self.horario.data_hora
+        )
+        da_ana = agendar_consulta(
+            profissional=self.profissional, paciente=self.paciente,
+            horario=self.horario, chave_idempotencia=chave,
+        )
+        do_bruno = agendar_consulta(
+            profissional=self.outro, paciente=self.outro_paciente,
+            horario=externo, chave_idempotencia=chave,
+        )
+        self.assertNotEqual(da_ana.pk, do_bruno.pk)
+        self.assertEqual(RequisicaoIdempotente.objects.count(), 2)
+
+    def test_falha_nao_consome_a_chave(self):
+        self.reservar()
+        with self.assertRaises(ConflitoAgendamento):
+            agendar_consulta(
+                profissional=self.profissional, paciente=self.paciente,
+                horario=self.horario, chave_idempotencia=str(uuid4()),
+            )
+        self.assertFalse(RequisicaoIdempotente.objects.exists())
+
+    # ---------- Idempotency-Key, 409 e 422 na view ----------
+
+    def test_view_renderiza_campo_oculto_da_chave(self):
+        self.assertContains(self.client.get(self.url), 'name="chave_idempotencia"')
+
+    def test_view_com_idempotency_key_repetida_nao_duplica(self):
+        dados = {'paciente': self.paciente.pk, 'agenda': self.horario.pk}
+        cabecalho = {'Idempotency-Key': str(uuid4())}
+        destino = reverse('agendaProfissional')
+        primeira = self.client.post(self.url, dados, headers=cabecalho)
+        segunda = self.client.post(self.url, dados, headers=cabecalho)
+        self.assertRedirects(primeira, destino, fetch_redirect_response=False)
+        self.assertRedirects(segunda, destino, fetch_redirect_response=False)
+        self.assertEqual(Consulta.objects.count(), 1)
+        self.assertEqual(OutboxEvent.objects.count(), 1)
+
+    def test_view_com_chave_no_campo_oculto_repetida_nao_duplica(self):
+        dados = {
+            'paciente': self.paciente.pk, 'agenda': self.horario.pk,
+            'chave_idempotencia': str(uuid4()),
+        }
+        destino = reverse('agendaProfissional')
+        primeira = self.client.post(self.url, dados)
+        segunda = self.client.post(self.url, dados)
+        self.assertRedirects(primeira, destino, fetch_redirect_response=False)
+        self.assertRedirects(segunda, destino, fetch_redirect_response=False)
+        self.assertEqual(Consulta.objects.count(), 1)
+        self.assertEqual(OutboxEvent.objects.count(), 1)
+
+    def test_view_chave_reutilizada_com_outro_corpo_retorna_422(self):
+        outro_horario = Agenda.objects.create(
+            profissional=self.profissional,
+            data_hora=self.horario.data_hora + timedelta(hours=1),
+        )
+        cabecalho = {'Idempotency-Key': str(uuid4())}
+        self.client.post(
+            self.url, {'paciente': self.paciente.pk, 'agenda': self.horario.pk},
+            headers=cabecalho,
+        )
+        resposta = self.client.post(
+            self.url, {'paciente': self.paciente.pk, 'agenda': outro_horario.pk},
+            headers=cabecalho,
+        )
+        self.assertEqual(resposta.status_code, 422)
+        self.assertEqual(Consulta.objects.count(), 1)
+
+    def test_view_retorna_409_e_nao_500_quando_perde_a_corrida(self):
+        # O formulário validou, mas outra requisição ocupou o horário antes do serviço.
+        mensagem = 'Este horário já está ocupado. Selecione outro horário.'
+        with patch('agenda.views.agendar_consulta', side_effect=ConflitoAgendamento(mensagem)):
+            resposta = self.client.post(self.url, {
+                'paciente': self.paciente.pk, 'agenda': self.horario.pk,
+            })
+        self.assertEqual(resposta.status_code, 409)
+        self.assertIn(mensagem, resposta.context['form'].non_field_errors())
+        self.assertFalse(Consulta.objects.exists())
 
 
 class CadastroProfissionalTests(TestCase):
@@ -883,3 +1142,84 @@ class CargaDeDadosTests(TestCase):
         self.assertEqual(get_user_model().objects.count(), 2)
         for profissional in Profissional.objects.all():
             self.assertFalse(profissional.user.has_usable_password())
+
+
+# ---------- Concorrência real (somente PostgreSQL) ----------
+
+def executar_em_paralelo(funcoes):
+    """Dispara as funções ao mesmo tempo; devolve o resultado ou a exceção de cada uma."""
+    barreira = threading.Barrier(len(funcoes))
+    resultados = [None] * len(funcoes)
+
+    def rodar(indice, funcao):
+        try:
+            barreira.wait(timeout=10)
+            resultados[indice] = funcao()
+        except Exception as exc:  # o teste inspeciona o tipo da exceção
+            resultados[indice] = exc
+        finally:
+            connection.close()
+
+    threads = [
+        threading.Thread(target=rodar, args=(i, f)) for i, f in enumerate(funcoes)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    return resultados
+
+
+@skipUnlessDBFeature('has_select_for_update')
+class AgendamentoConcorrenteTests(TransactionTestCase):
+    """Em SQLite (sem SELECT ... FOR UPDATE) esta classe é pulada."""
+
+    def setUp(self):
+        self.profissional = criar_profissional('ana', '0211111')
+        self.horario = Agenda.objects.create(
+            profissional=self.profissional,
+            data_hora=timezone.now() + timedelta(days=2),
+        )
+
+    def ativas(self):
+        return Consulta.objects.filter(agenda=self.horario).exclude(
+            status=Consulta.Status.CANCELADA
+        )
+
+    def test_requisicoes_simultaneas_criam_exatamente_uma_consulta(self):
+        pacientes = [
+            Paciente.objects.create(
+                profissional=self.profissional, nome=f'P{i}', telefone=str(100 + i)
+            )
+            for i in range(5)
+        ]
+        resultados = executar_em_paralelo([
+            (lambda p=p: agendar_consulta(
+                profissional=self.profissional, paciente=p, horario=self.horario,
+            ))
+            for p in pacientes
+        ])
+        sucessos = [r for r in resultados if isinstance(r, Consulta)]
+        conflitos = [r for r in resultados if isinstance(r, ConflitoAgendamento)]
+        self.assertEqual(len(sucessos), 1, resultados)
+        self.assertEqual(len(conflitos), 4, resultados)
+        self.assertEqual(self.ativas().count(), 1)
+        self.assertEqual(OutboxEvent.objects.count(), 1)
+
+    def test_mesma_chave_simultanea_devolve_a_mesma_consulta(self):
+        paciente = Paciente.objects.create(
+            profissional=self.profissional, nome='P', telefone='123',
+        )
+        chave = str(uuid4())
+        resultados = executar_em_paralelo([
+            (lambda: agendar_consulta(
+                profissional=self.profissional, paciente=paciente,
+                horario=self.horario, chave_idempotencia=chave,
+            ))
+            for _ in range(2)
+        ])
+        self.assertTrue(all(isinstance(r, Consulta) for r in resultados), resultados)
+        self.assertEqual(resultados[0].pk, resultados[1].pk)
+        self.assertEqual(self.ativas().count(), 1)
+        self.assertEqual(OutboxEvent.objects.count(), 1)
+        self.assertEqual(RequisicaoIdempotente.objects.count(), 1)

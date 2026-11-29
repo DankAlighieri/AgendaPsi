@@ -114,10 +114,25 @@ def _consulta_da_chave(profissional, chave, payload_hash):
         raise ChaveIdempotenciaReutilizada('Esta chave já foi usada com outros dados.')
     return registro.consulta
 
+def _hash_agendamento(paciente_id, horario_id):
+    return sha256(f'{paciente_id}|{horario_id}'.encode()).hexdigest()
+
+
+def agendamento_ja_processado(*, profissional, chave, paciente_id, horario_id):
+    """Replay de uma chave já concluída. Devolve None se a chave é nova."""
+    if not chave:
+        return None
+    try:
+        paciente_id, horario_id = int(paciente_id), int(horario_id)
+    except (TypeError, ValueError):
+        return None  # o formulário rejeita esses valores
+    return _consulta_da_chave(
+        profissional, chave, _hash_agendamento(paciente_id, horario_id)
+    )
 
 def agendar_consulta(*, profissional, paciente, horario, chave_idempotencia=None):
     """Reserva o horário e grava o evento do Google na outbox, na mesma transação."""
-    payload_hash = sha256(f'{paciente.pk}|{horario.pk}'.encode()).hexdigest()
+    payload_hash = _hash_agendamento(paciente.pk, horario.pk)
 
     try:
         with transaction.atomic():
