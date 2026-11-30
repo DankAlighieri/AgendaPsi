@@ -1,12 +1,13 @@
 from datetime import timedelta
 from uuid import uuid4
 from django.http import HttpResponseBadRequest
-from .forms import ConsultaForm, HorarioIndividualForm, HorariosLoteForm, LoginForm, ProfissionalFormCadastro, PacienteFormCadastro, ProfissionalFormUpdate,TratamentoFormCadastro
-from .models import Consulta
+from .forms import ConsultaForm, HorarioIndividualForm, HorariosLoteForm, LoginForm, ProfissionalFormCadastro, PacienteFormCadastro, ProfissionalFormUpdate,TratamentoFormCadastro, GestaoObjetivosForm, StatusObjetivoForm
+from .models import Consulta, Tratamento
 from .services import agendar_consulta, criar_horario_individual, criar_horarios_lote, horarios_futuros, intervalo_semana, agrupar_por_dia
 from .decorators import profissional_required
 from django.core.exceptions import ValidationError
-from django.shortcuts import render, redirect
+from django.db.models import F
+from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib import messages
 from django.contrib.auth import authenticate, login, logout
 from django.utils.http import url_has_allowed_host_and_scheme
@@ -62,8 +63,10 @@ def cadastroProfissional(req):
 
 @profissional_required
 def cadastroTratamento(req):
+    # ?paciente=<id> apenas pré-seleciona; o form só aceita pacientes do profissional.
     form = TratamentoFormCadastro(
         req.POST if req.method == "POST" else None,
+        initial={"paciente": req.GET.get("paciente")},
         profissional=req.profissional,
     )
 
@@ -72,7 +75,91 @@ def cadastroTratamento(req):
         messages.success(req, "Tratamento cadastrado")
         return redirect("cadastroTratamento")
 
-    return render(req, "cadastro.html", {"form": form})
+    return render(req, "cadastro.html", {
+        "form": form,
+        "titulo": "Cadastro de tratamento",
+        "subtitulo": "O tratamento vale para todas as sessões do paciente.",
+        "link_url": reverse("index"),
+        "link_texto": "Voltar à agenda",
+        "texto_botao": "Cadastrar",
+    })
+
+@profissional_required
+def cadastroGestaoObjetivo(req, tratamento_id):
+    # filtro contra Broken access
+    tratamento = get_object_or_404(
+        Tratamento.objects.select_related("paciente"),
+        pk=tratamento_id,
+        paciente__profissional=req.profissional,
+    )
+
+    form_novo = GestaoObjetivosForm()
+    form_status_enviado = None
+    objetivo_enviado_id = None
+
+    if req.method == "POST":
+        acao = req.POST.get("acao")
+
+        if acao == "cadastrar":
+            form_novo = GestaoObjetivosForm(req.POST)
+
+            if form_novo.is_valid():
+                objetivo = form_novo.save(commit=False)
+                objetivo.tratamento = tratamento
+                objetivo.save()
+                messages.success(req, "Objetivo cadastrado.")
+                return redirect("cadastroGestaoObjetivo", tratamento_id=tratamento.pk)
+
+        elif acao == "status":
+            objetivo_id = req.POST.get("objetivo_id", "")
+            if not objetivo_id.isdecimal():
+                return HttpResponseBadRequest("Objetivo inválido.")
+
+            objetivo = get_object_or_404(tratamento.objetivos, pk=objetivo_id)
+            objetivo_enviado_id = objetivo.pk
+            form_status_enviado = StatusObjetivoForm(
+                req.POST, auto_id=f"id_objetivo_{objetivo.pk}_%s"
+            )
+
+            # atomic
+            if form_status_enviado.is_valid():
+                atualizados = tratamento.objetivos.filter(
+                    pk=objetivo.pk,
+                    versao=form_status_enviado.cleaned_data["versao"],
+                ).update(
+                    status=form_status_enviado.cleaned_data["status"],
+                    versao=F("versao") + 1, # mantendo o controle otimista de versao
+                )
+
+                if atualizados:
+                    messages.success(req, "Status atualizado.")
+                else:
+                    messages.error(
+                        req,
+                        "O objetivo foi alterado em outro acesso. "
+                        "Confira o status atual e tente novamente.",
+                    )
+                return redirect("cadastroGestaoObjetivo", tratamento_id=tratamento.pk)
+
+        else:
+            return HttpResponseBadRequest("Ação inválida.")
+
+    objetivos = []
+    for objetivo in tratamento.objetivos.order_by("pk"):
+        if objetivo.pk == objetivo_enviado_id:
+            form_status = form_status_enviado
+        else:
+            form_status = StatusObjetivoForm(
+                initial={"status": objetivo.status, "versao": objetivo.versao},
+                auto_id=f"id_objetivo_{objetivo.pk}_%s",
+            )
+        objetivos.append((objetivo, form_status))
+
+    return render(req, "gestao_objetivos.html", {
+        "tratamento": tratamento,
+        "objetivos": objetivos,
+        "form_novo": form_novo,
+    })
 
 def loginProfissional(req):
     destino = req.POST.get("next") or req.GET.get("next") or ""

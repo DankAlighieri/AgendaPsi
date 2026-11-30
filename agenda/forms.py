@@ -5,7 +5,7 @@ from django.contrib.auth import get_user_model
 from django.contrib.auth.password_validation import validate_password
 from django.db import transaction, IntegrityError
 from django.utils import timezone
-from .models import Agenda, Paciente, Profissional,Tratamento
+from .models import Agenda, Paciente, Profissional,Tratamento, ObjetivoTerapeutico
 from .services import MAX_SEMANAS_LOTE, horarios_futuros
 ###
 # Reutilizando o modelo de dados ja definido
@@ -67,6 +67,20 @@ class TratamentoFormCadastro(forms.ModelForm):
             )
 
         return cleaned
+
+class GestaoObjetivosForm(forms.ModelForm):
+    class Meta:
+        model = ObjetivoTerapeutico
+        fields = ["descricao"]
+        labels = {"descricao": "Descrição"}
+
+class StatusObjetivoForm(forms.Form):
+    status = forms.ChoiceField(
+        label="Status",
+        choices = ObjetivoTerapeutico.Status.choices,
+    )
+    
+    versao = forms.IntegerField(min_value=0, widget=forms.HiddenInput)
 
 class PacienteFormCadastro(forms.ModelForm):
 
