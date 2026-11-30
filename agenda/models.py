@@ -243,6 +243,9 @@ class ObjetivoTerapeutico(models.Model):
         choices=Status.choices,
         default=Status.PENDENTE
     )
+
+    versao = models.PositiveIntegerField(default=0)
+
     def __str__(self):
         return f'{self.descricao[:50]} ({self.get_status_display()})'
 
