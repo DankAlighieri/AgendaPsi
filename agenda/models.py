@@ -1,5 +1,6 @@
 from django.db import models
 from django.core.exceptions import ValidationError
+from django.core.validators import RegexValidator
 from django.utils import timezone
 from django.conf import settings
 
@@ -12,7 +13,19 @@ class Profissional(models.Model):
     nome = models.CharField(max_length=150)
     email = models.EmailField(unique=True)
     telefone = models.CharField(max_length=20)
-    crp = models.CharField(max_length=20, unique=True)
+    crp = models.CharField(
+        max_length=20,
+        unique=True,
+        validators=[
+            RegexValidator(
+                regex=r"\A[0-9]{6,8}\Z",
+                message=(
+                    "Informe um CRP válido: região (2 dígitos) e "
+                    "registro (4 a 6 dígitos)."
+                ),
+            )
+        ],
+    )
 
     def __str__(self):
         return self.nome
@@ -71,6 +84,11 @@ class Agenda(models.Model):
 
 
 class Consulta(models.Model):
+    class SyncStatusGoogleCalendar(models.TextChoices):
+        PENDENTE = 'PENDENTE', 'Pendente'
+        SINCRONIZADO = 'SINCRONIZADO', 'Sincronizado'
+        FALHA = 'FALHA', 'Falha'
+
 
     class Status(models.TextChoices):
         AGENDADA = 'AGENDADA', 'Agendada'
@@ -99,6 +117,12 @@ class Consulta(models.Model):
     google_event_id = models.CharField(
         max_length=255,
         blank=True
+    )
+
+    google_sync_status = models.CharField(
+        max_length=15,
+        choices=SyncStatusGoogleCalendar.choices,
+        default=SyncStatusGoogleCalendar.PENDENTE
     )
 
     class Meta:
@@ -240,3 +264,62 @@ class LoteAgenda(models.Model):
             ),
         ]
 
+class OutboxEvent(models.Model):
+    class Tipo(models.TextChoices):
+        CREATE_EVENT = 'CREATE_EVENT', 'Criar evento no Google Calendar'
+
+    class Status(models.TextChoices):
+        PENDENTE = 'PENDENTE', 'Pendente'
+        PROCESSADO = 'PROCESSADO', 'Processado'
+        FALHA = 'FALHA', 'Falha definitiva'
+
+    tipo = models.CharField(max_length=20, choices=Tipo.choices)
+    consulta = models.ForeignKey(
+        Consulta, on_delete=models.CASCADE, related_name='outbox'
+    )
+    payload = models.JSONField(default=dict)
+    status = models.CharField(
+        max_length=10, choices=Status.choices, default=Status.PENDENTE
+    )
+    tentativas = models.PositiveIntegerField(default=0)
+    proxima_tentativa_em = models.DateTimeField(default=timezone.now)
+    ultimo_erro = models.TextField(blank=True)
+    criado_em = models.DateTimeField(default=timezone.now)
+    processado_em = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['consulta'],
+                condition=models.Q(tipo='CREATE_EVENT'),
+                name='outbox_create_event_unico_por_consulta',
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=['status', 'proxima_tentativa_em'],
+                name='outbox_fila_idx',
+            ),
+        ]
+
+
+class RequisicaoIdempotente(models.Model):
+    profissional = models.ForeignKey(
+        Profissional, on_delete=models.CASCADE, related_name='requisicoes_idempotentes'
+    )
+    escopo = models.CharField(max_length=50)
+    chave = models.CharField(max_length=255)
+    payload_hash = models.CharField(max_length=64)
+    consulta = models.ForeignKey(
+        Consulta, on_delete=models.CASCADE, null=True, blank=True,
+        related_name='+',
+    )
+    criado_em = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['profissional', 'escopo', 'chave'],
+                name='requisicao_idempotente_unica',
+            ),
+        ]

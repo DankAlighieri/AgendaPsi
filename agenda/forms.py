@@ -258,6 +258,8 @@ class PacienteFormUpdate(forms.ModelForm):
         return paciente
 
 class ProfissionalFormCadastro(forms.ModelForm):
+    crp = forms.CharField(max_length=20)
+
     senha = forms.CharField(
         label="Senha",
         widget=forms.PasswordInput # esconder input com *
@@ -273,8 +275,7 @@ class ProfissionalFormCadastro(forms.ModelForm):
         fields = ["nome", "email", "telefone", "crp"]
 
     def clean_crp(self):
-        # normalizacao melhor
-        crp = re.sub(r"[\s./-]", "", self.cleaned_data["crp"])
+        crp = re.sub(r"\D", "", self.cleaned_data["crp"])
         # 2 dígitos da região mais 4 a 6 do registro
         if not re.fullmatch(r"[0-9]{6,8}", crp):
             raise forms.ValidationError(
