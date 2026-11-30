@@ -1,12 +1,12 @@
 from datetime import timedelta
 from uuid import uuid4
 from django.http import HttpResponseBadRequest
-from .forms import ConsultaForm, HorarioIndividualForm, HorariosLoteForm, LoginForm, ProfissionalFormCadastro, PacienteFormCadastro, ProfissionalFormUpdate,TratamentoFormCadastro
+from .forms import ConsultaForm, HorarioIndividualForm, HorariosLoteForm, LoginForm, ProfissionalFormCadastro, PacienteFormCadastro, ProfissionalFormUpdate,TratamentoFormCadastro,PacienteFormUpdate
 from .models import Consulta
-from .services import agendar_consulta, criar_horario_individual, criar_horarios_lote, horarios_futuros, intervalo_semana, agrupar_por_dia
+from .services import agendar_consulta, criar_horario_individual, criar_horarios_lote, horarios_futuros, intervalo_semana, agrupar_por_dia, ChaveIdempotenciaReutilizada, ConflitoAgendamento, agendar_consulta, agendamento_ja_processado
 from .decorators import profissional_required
 from django.core.exceptions import ValidationError
-from django.shortcuts import render, redirect
+from django.shortcuts import get_object_or_404, render, redirect
 from django.contrib import messages
 from django.contrib.auth import authenticate, login, logout
 from django.utils.http import url_has_allowed_host_and_scheme
@@ -146,6 +146,26 @@ def cadastroPaciente(req):
             "link_texto": "Voltar à agenda",
             "texto_botao": "Salvar",
         })
+@profissional_required
+def pacienteUpdate(req,paciente_id):
+
+    paciente = get_object_or_404(
+        req.profissional.pacientes, id=paciente_id, profissional=req.profissional
+    )
+    form = PacienteFormUpdate(
+                req.POST if req.method == "POST" else None,
+                instance=paciente
+    )
+
+    if req.method == "POST" and form.is_valid():
+        try:
+            form.save()
+            messages.success(req, "Paciente atualizado")
+            return redirect("cadastroPaciente")
+        except ValidationError as exc:
+            form.add_error(None, exc)
+
+    return render(req, "cadastro.html", {"form": form})
 
 @profissional_required
 def agenda_profissional(req):
@@ -155,18 +175,51 @@ def agenda_profissional(req):
 def cadastro_consulta(req):
     profissional = req.profissional
     form = ConsultaForm(req.POST if req.method == 'POST' else None, profissional=profissional)
-    if req.method == 'POST' and form.is_valid():
+    chave = (
+        req.headers.get('Idempotency-Key')
+        or req.POST.get('chave_idempotencia')
+        or str(uuid4())
+    )[:255]
+    status = 200
+
+    if req.method == 'POST':
         try:
-            agendar_consulta(
-                profissional=profissional, paciente=form.cleaned_data['paciente'],
-                horario=form.cleaned_data['agenda'],
+            anterior = agendamento_ja_processado(
+                profissional=profissional, chave=chave,
+                paciente_id=req.POST.get('paciente'),
+                horario_id=req.POST.get('agenda'),
             )
-        except ValidationError as exc:
+        except ChaveIdempotenciaReutilizada as exc:
+            form.is_valid()  # necessário para poder usar add_error
             form.add_error(None, exc)
+            status = 422
         else:
-            messages.success(req, 'Consulta agendada com sucesso! O horário está ocupado.')
-            return redirect('agendaProfissional')
-    return render(req, 'consulta.html', {'profissional': profissional, 'form': form})
+            if anterior is not None:
+                messages.info(req, 'Esta consulta já havia sido agendada.')
+                return redirect('agendaProfissional')
+            if form.is_valid():
+                try:
+                    agendar_consulta(
+                        profissional=profissional,
+                        paciente=form.cleaned_data['paciente'],
+                        horario=form.cleaned_data['agenda'],
+                        chave_idempotencia=chave,
+                    )
+                except ConflitoAgendamento as exc:
+                    form.add_error(None, exc)
+                    status = 409
+                except ChaveIdempotenciaReutilizada as exc:
+                    form.add_error(None, exc)
+                    status = 422
+                except ValidationError as exc:
+                    form.add_error(None, exc)
+                else:
+                    messages.success(req, 'Consulta agendada com sucesso! O horário agora está ocupado.')
+                    return redirect('agendaProfissional')
+
+    return render(req, 'consulta.html', {
+        'profissional': profissional, 'form': form, 'chave_idempotencia': chave,
+    }, status=status)
 
 @profissional_required
 def gerenciar_horarios(req):
