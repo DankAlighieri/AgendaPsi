@@ -150,7 +150,7 @@ class PacienteFormCadastro(forms.ModelForm):
             raise forms.ValidationError("Informe um CPF válido.")
 
         return cpf
-    
+
     def clean_telefone(self):
         telefone = re.sub(r"[\s().-]", "", self.cleaned_data["telefone"])
         # DDD e número, com ou sem o código do país.
@@ -169,7 +169,111 @@ class PacienteFormCadastro(forms.ModelForm):
     
     #chamar o form.is_valid() na view
 
+class PacienteFormUpdate(forms.ModelForm):
+    data_nascimento = forms.DateField(
+        label="Data de nascimento (opcional)",
+        required=False,
+        widget=forms.DateInput(attrs={"type": "date"}),
+    )
+    cpf = forms.CharField(
+        label="CPF (opcional)",   
+        required=False,
+        max_length=14,
+        widget=forms.TextInput(attrs={
+            "placeholder": "000.000.000-00",
+            "inputmode": "numeric",
+            "autocomplete": "off",
+        }),
+    )
+    nome = forms.CharField(
+        label="Nome",
+        max_length=150,
+    )
+    telefone = forms.CharField(
+        label="Telefone",
+        max_length=20,
+        widget=forms.TextInput(attrs={
+            "placeholder": "(00) 00000-0000",
+            "inputmode": "numeric",
+            "autocomplete": "off",
+        }),
+    )
+    email = forms.EmailField(
+        label="Email (opcional)",
+        max_length=254,
+        required=False,
+    )
+    class Meta:
+        model = Paciente
+        fields = ["data_nascimento", "cpf", "nome", "telefone", "email"]
+
+    def clean_cpf(self):
+        cpf = self.cleaned_data["cpf"].strip().replace(".", "").replace("-", "").replace(" ", "")
+        if not cpf:
+            return ""
+        if (
+            len(cpf) != 11
+            or not cpf.isascii()
+            or not cpf.isdigit()
+            or cpf == cpf[0] * 11
+        ):
+            raise forms.ValidationError("Informe um CPF válido.")
+
+        digitos = [int(digito) for digito in cpf]
+        soma = sum(digito * peso for digito, peso in zip(digitos[:9], range(10, 1, -1)))
+        primeiro = (soma * 10) % 11
+        if primeiro == 10:
+            primeiro = 0
+
+        soma = sum(digito * peso for digito, peso in zip(digitos[:10], range(11, 1, -1)))
+        segundo = (soma * 10) % 11
+        if segundo == 10:
+            segundo = 0
+
+        if digitos[9:] != [primeiro, segundo]:
+            raise forms.ValidationError("Informe um CPF válido.")
+        outro_cpf = Paciente.objects.filter(cpf = cpf).exclude(pk=self.instance.pk).exists()
+        if outro_cpf:
+            raise forms.ValidationError("Já existe um paciente com este cpf.")
+
+        return cpf
+    
+    def clean_telefone(self):
+        telefone = re.sub(r"[\s().-]", "", self.cleaned_data["telefone"])
+        # DDD e número, com ou sem o código do país.
+        if not re.fullmatch(r"\+?[0-9]{10,13}", telefone):
+            raise forms.ValidationError("Informe um telefone válido, com DDD.")
+        return telefone
+
+    def clean_data_nascimento(self):
+        data = self.cleaned_data["data_nascimento"]
+        if data and data > timezone.localdate():
+            raise forms.ValidationError("A data de nascimento não pode ser no futuro.")
+        return data
+
+    def clean_email(self):
+
+        email = self.cleaned_data["email"].strip().lower()
+
+        if email and Paciente.objects.filter(email=email).exclude(pk=self.instance.pk).exists():
+            raise forms.ValidationError("Já existe um paciente com este e-mail.")
+
+        return email
+
+    def save(self,commit=True):
+        paciente = super().save(commit=False)
+        if commit:
+            if paciente.pk:
+                campos_alterados = self.changed_data
+                if campos_alterados:
+                    paciente.save(update_fields=campos_alterados)
+            else:
+                paciente.save()
+        return paciente
+
 class ProfissionalFormCadastro(forms.ModelForm):
+    crp = forms.CharField(max_length=20)
+
     senha = forms.CharField(
         label="Senha",
         widget=forms.PasswordInput # esconder input com *
@@ -185,8 +289,7 @@ class ProfissionalFormCadastro(forms.ModelForm):
         fields = ["nome", "email", "telefone", "crp"]
 
     def clean_crp(self):
-        # normalizacao melhor
-        crp = re.sub(r"[\s./-]", "", self.cleaned_data["crp"])
+        crp = re.sub(r"\D", "", self.cleaned_data["crp"])
         # 2 dígitos da região mais 4 a 6 do registro
         if not re.fullmatch(r"[0-9]{6,8}", crp):
             raise forms.ValidationError(
