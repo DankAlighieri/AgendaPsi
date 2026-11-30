@@ -41,14 +41,34 @@ dos dados vem sempre da sessão (`request.profissional`). Nenhuma URL ou
 formulário aceita `profissional_id`.
 
 O e-mail e o telefone podem ser alterados em `/updatePerfil`; o e-mail de login
-acompanha a mudança. O CRP não é editável e é salvo só com dígitos: 2 da região
-mais 4 a 6 do registro.
+acompanha a mudança. O CRP não é editável. No cadastro, todo caractere que não
+for dígito é removido; o resultado precisa ter 2 dígitos de região e 4 a 6 de
+registro. A região aceita qualquer valor de dois dígitos.
+
+A migração `0012` aplica a mesma normalização aos CRPs antigos. Se o resultado
+ficar com tamanho inválido ou gerar duplicidade, a migração para e informa os
+IDs que precisam ser corrigidos antes de continuar.
 
 Toda página nova com dados do profissional precisa de um teste de acesso
 cruzado: criar dois profissionais com `User` e verificar que um não lê nem
 altera os dados do outro (veja `IsolamentoTests` em `agenda/tests.py`). Rotas
 que recebam o id de um registro devem filtrar pelo profissional da sessão e
 responder 404 para registro alheio.
+
+Para uma rota de detalhe, aplique a restrição de proprietário antes de buscar
+pelo identificador. Por exemplo, para uma consulta:
+
+```python
+consulta = get_object_or_404(
+    Consulta.objects.filter(paciente__profissional=request.profissional),
+    pk=consulta_id,
+)
+```
+
+O mesmo teste deve solicitar um registro alheio e um identificador inexistente,
+confirmando `404` em ambos os casos. Assim, a resposta não revela se o registro
+existe para outro profissional. Atualmente, o projeto não possui rotas de
+detalhe que recebam IDs; aplique esse padrão quando uma história criar uma.
 
 ### Profissionais antigos
 
