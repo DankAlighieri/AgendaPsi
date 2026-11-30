@@ -1,5 +1,6 @@
 from django.db import models
 from django.core.exceptions import ValidationError
+from django.core.validators import RegexValidator
 from django.utils import timezone
 from django.conf import settings
 
@@ -12,7 +13,19 @@ class Profissional(models.Model):
     nome = models.CharField(max_length=150)
     email = models.EmailField(unique=True)
     telefone = models.CharField(max_length=20)
-    crp = models.CharField(max_length=20, unique=True)
+    crp = models.CharField(
+        max_length=20,
+        unique=True,
+        validators=[
+            RegexValidator(
+                regex=r"\A[0-9]{6,8}\Z",
+                message=(
+                    "Informe um CRP válido: região (2 dígitos) e "
+                    "registro (4 a 6 dígitos)."
+                ),
+            )
+        ],
+    )
 
     def __str__(self):
         return self.nome
