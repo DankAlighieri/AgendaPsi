@@ -6,7 +6,7 @@ from .models import Consulta
 from .services import agendar_consulta, criar_horario_individual, criar_horarios_lote, horarios_futuros, intervalo_semana, agrupar_por_dia
 from .decorators import profissional_required
 from django.core.exceptions import ValidationError
-from django.shortcuts import render, redirect
+from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib import messages
 from django.contrib.auth import authenticate, login, logout
 from django.utils.http import url_has_allowed_host_and_scheme
@@ -167,6 +167,27 @@ def cadastro_consulta(req):
             messages.success(req, 'Consulta agendada com sucesso! O horário está ocupado.')
             return redirect('agendaProfissional')
     return render(req, 'consulta.html', {'profissional': profissional, 'form': form})
+
+@profissional_required
+@require_POST
+def cancelamento_consulta(req, consulta_id):
+    consulta = get_object_or_404(
+        Consulta,
+        pk=consulta_id,
+        paciente__profissional=req.profissional,
+    )
+    if consulta.status == Consulta.Status.CANCELADA:
+        messages.info(req, "A consulta já está cancelada.")
+        return redirect("agendaProfissional")
+
+    if consulta.status != Consulta.Status.AGENDADA:
+        messages.info(req, "A consulta não está agendada para ser cancelada.")
+        return redirect("agendaProfissional")
+
+    consulta.status = Consulta.Status.CANCELADA
+    consulta.save(update_fields=["status"])
+    messages.success(req, "Consulta cancelada.")
+    return redirect("agendaProfissional")
 
 @profissional_required
 def gerenciar_horarios(req):
