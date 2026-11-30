@@ -38,6 +38,7 @@
         <a href="{% url 'cadastroConsulta' %}">Cadastrar nova consulta</a>
         <a href="{% url 'gerenciarHorarios' %}">Cadastrar horários na agenda</a>
         <a href="{%url 'cadastroPaciente'%}"> Cadastrar Novo Paciente</a>
+        <a href="{% url 'listarPacientes' %}">Meus pacientes</a>
         <a href="{%url 'updatePerfilProfissional'%}">Atualizar perfil</a>
         {% if user.is_authenticated %}
             <form method="POST" action="{% url 'logout' %}">
