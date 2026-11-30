@@ -20,8 +20,21 @@
     <ul class="horarios">
     {% for horario in dia.horarios %}
         <li class="horario {% if horario.reservado %}ocupado{% else %}livre{% endif %}">
+        {% if horario.reservado and horario.tratamento_ativo_id %}
+            <a href="{% url 'cadastroGestaoObjetivo' horario.tratamento_ativo_id %}" title="Gerenciar objetivos do tratamento">
+                <strong>{{ horario.data_hora|date:'H:i' }}</strong>
+                <small>Ocupado</small>
+            </a>
+        {% elif horario.reservado %}
+            <a href="{% url 'cadastroTratamento' %}?paciente={{ horario.paciente_reservado_id }}" title="Cadastrar tratamento para o paciente">
+                <strong>{{ horario.data_hora|date:'H:i' }}</strong>
+                <small>Ocupado</small>
+                <small>+ Tratamento</small>
+            </a>
+        {% else %}
             <strong>{{ horario.data_hora|date:'H:i' }}</strong>
             <small>{% if horario.reservado %}Ocupado{% else %}Livre{% endif %}</small>
+        {% endif %}
         </li>
     {% endfor %}
     </ul>
