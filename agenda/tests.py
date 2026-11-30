@@ -961,6 +961,13 @@ class AgendamentoTests(TestCase):
         self.assertFalse(Consulta.objects.exists())
 
 
+def criar_profissionais_com_sessao(client):
+    profissional_a = criar_profissional('ana', '0211111')
+    profissional_b = criar_profissional('bruno', '0222222')
+    client.force_login(profissional_a.user)
+    return profissional_a, profissional_b
+
+
 class CadastroProfissionalTests(TestCase):
     def dados(self, **extras):
         return {
@@ -1158,19 +1165,23 @@ class PerfilTests(TestCase):
 
 class IsolamentoTests(TestCase):
     def setUp(self):
-        self.ana = criar_profissional('ana', '0211111')
-        self.bruno = criar_profissional('bruno', '0222222')
+        self.ana, self.bruno = criar_profissionais_com_sessao(self.client)
+        self.paciente_ana = Paciente.objects.create(
+            profissional=self.ana, nome='Paciente Ana', telefone='87988887776',
+        )
         self.paciente_bruno = Paciente.objects.create(
             profissional=self.bruno, nome='Paciente Sigiloso', telefone='87988887777',
+        )
+        data_hora_bruno = (timezone.now() + timedelta(days=60)).replace(
+            hour=20, minute=37, second=0, microsecond=0,
         )
         self.horario_bruno = Agenda.objects.create(
             profissional=self.bruno, data_hora=timezone.now() + datetime_.timedelta(days=60),
         )
-        Consulta.objects.create(
+        self.consulta_bruno = Consulta.objects.create(
             paciente=self.paciente_bruno, agenda=self.horario_bruno,
             data_hora=self.horario_bruno.data_hora,
         )
-        self.client.force_login(self.ana.user)
 
     def test_nao_le_dados_de_outro_profissional(self):
         for nome in ('index', 'agendaProfissional', 'cadastroConsulta',
@@ -1179,6 +1190,38 @@ class IsolamentoTests(TestCase):
                 response = self.client.get(reverse(nome))
                 self.assertNotContains(response, 'Paciente Sigiloso')
                 self.assertNotContains(response, 'bruno@example.com')
+
+    def test_agenda_e_consultas_de_outro_profissional_nao_aparecem(self):
+        semana = self.horario_bruno.data_hora.date().isoformat()
+        response = self.client.get(
+            reverse('agendaProfissional'),
+            {'semana': semana},
+        )
+
+        self.assertEqual(response.context['profissional'], self.ana)
+        self.assertNotIn(
+            self.horario_bruno.pk,
+            {horario.pk for horario in response.context['horarios']},
+        )
+        self.assertFalse(
+            response.context['consultas']
+            .filter(pk=self.consulta_bruno.pk)
+            .exists()
+        )
+
+    def test_formulario_lista_apenas_pacientes_do_profissional_logado(self):
+        response = self.client.get(reverse('cadastroConsulta'))
+        pacientes = list(response.context['form'].fields['paciente'].queryset)
+
+        self.assertEqual(pacientes, [self.paciente_ana])
+        self.assertNotIn(self.paciente_bruno, pacientes)
+
+    def test_perfil_exibido_e_o_do_profissional_logado(self):
+        response = self.client.get(reverse('updatePerfilProfissional'))
+
+        self.assertEqual(response.context['form'].instance, self.ana)
+        self.assertContains(response, 'ana@example.com')
+        self.assertNotContains(response, 'bruno@example.com')
 
     def test_dono_vem_da_sessao_e_ignora_id_enviado(self):
         self.client.post(reverse('cadastroPaciente'), {

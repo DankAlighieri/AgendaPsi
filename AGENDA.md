@@ -55,6 +55,21 @@ altera os dados do outro (veja `IsolamentoTests` em `agenda/tests.py`). Rotas
 que recebam o id de um registro devem filtrar pelo profissional da sessão e
 responder 404 para registro alheio.
 
+Para uma rota de detalhe, aplique a restrição de proprietário antes de buscar
+pelo identificador. Por exemplo, para uma consulta:
+
+```python
+consulta = get_object_or_404(
+    Consulta.objects.filter(paciente__profissional=request.profissional),
+    pk=consulta_id,
+)
+```
+
+O mesmo teste deve solicitar um registro alheio e um identificador inexistente,
+confirmando `404` em ambos os casos. Assim, a resposta não revela se o registro
+existe para outro profissional. Atualmente, o projeto não possui rotas de
+detalhe que recebam IDs; aplique esse padrão quando uma história criar uma.
+
 ### Profissionais antigos
 
 A migração `0010` cria um usuário para cada profissional que não tinha, sem
