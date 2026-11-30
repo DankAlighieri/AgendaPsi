@@ -1,0 +1,128 @@
+{% extends "base_agenda.html" %}
+
+{% block title %}Meus pacientes | AgendaPsi{% endblock %}
+
+{% block content %}
+
+<h1>Meus pacientes</h1>
+
+<p>Consulte e filtre os pacientes cadastrados em sua agenda.</p>
+
+<form method="GET">
+    <div style="margin-bottom: 16px;">
+        <label for="q">Buscar paciente</label>
+
+        <input
+            type="text"
+            id="q"
+            name="q"
+            value="{{ busca }}"
+            placeholder="Digite o nome do paciente..."
+        >
+    </div>
+
+    <div style="margin-bottom: 16px;">
+        <label for="tratamento_ativo">Situação do tratamento</label>
+
+        <select name="tratamento_ativo" id="tratamento_ativo">
+            <option value="" {% if tratamento_ativo == "" %}selected{% endif %}>
+                Todos os pacientes
+            </option>
+
+            <option value="true" {% if tratamento_ativo == "true" %}selected{% endif %}>
+                Com tratamento ativo
+            </option>
+
+            <option value="false" {% if tratamento_ativo == "false" %}selected{% endif %}>
+                Sem tratamento ativo
+            </option>
+        </select>
+    </div>
+
+    <button type="submit">Filtrar</button>
+
+    <a href="{% url 'listarPacientes' %}" style="margin-left: 12px;">
+        Limpar filtros
+    </a>
+</form>
+
+<hr>
+
+{% if pagina.object_list %}
+
+    <p>
+        {{ pagina.paginator.count }}
+        paciente(s) encontrado(s).
+    </p>
+
+    <div class="table-scroll">
+        <table>
+            <thead>
+                <tr>
+                    <th>Nome</th>
+                    <th>Telefone</th>
+                    <th>E-mail</th>
+                    <th>Tratamento</th>
+                    <th>Ações</th>
+                </tr>
+            </thead>
+
+            <tbody>
+                {% for paciente in pagina %}
+                    <tr>
+                        <td>{{ paciente.nome }}</td>
+
+                        <td>{{ paciente.telefone }}</td>
+
+                        <td>
+                            {{ paciente.email|default:"Não informado" }}
+                        </td>
+
+                        <td>
+                            {% if paciente.tem_tratamento_ativo %}
+                                Ativo
+                            {% else %}
+                                Sem tratamento ativo
+                            {% endif %}
+                        </td>
+
+                        <td>
+                            <a href="{% url 'pacienteUpdate' paciente.pk %}">
+                                Editar
+                            </a>
+                        </td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+
+    {% if pagina.has_other_pages %}
+        <div style="display: flex; justify-content: space-between; align-items: center;">
+
+            {% if pagina.has_previous %}
+                <a href="?q={{ busca|urlencode }}&tratamento_ativo={{ tratamento_ativo }}&page={{ pagina.previous_page_number }}">
+                    ← Anterior
+                </a>
+            {% endif %}
+
+            <span>
+                Página {{ pagina.number }} de {{ pagina.paginator.num_pages }}
+            </span>
+
+            {% if pagina.has_next %}
+                <a href="?q={{ busca|urlencode }}&tratamento_ativo={{ tratamento_ativo }}&page={{ pagina.next_page_number }}">
+                    Próxima →
+                </a>
+            {% endif %}
+
+        </div>
+    {% endif %}
+
+{% else %}
+
+    <p>Nenhum paciente encontrado.</p>
+
+{% endif %}
+
+{% endblock %}
