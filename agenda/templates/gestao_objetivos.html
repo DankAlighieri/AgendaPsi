@@ -1,0 +1,31 @@
+{% extends 'base_agenda.html' %}
+{% block title %}Objetivos terapêuticos{% endblock %}
+{% block content %}
+<h1>Objetivos terapêuticos — {{ tratamento.paciente.nome }}</h1>
+<p>Tratamento iniciado em {{ tratamento.data_inicio|date:"d/m/Y" }} ({{ tratamento.get_frequencia_display }}).</p>
+
+<h2>Objetivos cadastrados</h2>
+{% for objetivo, form_status in objetivos %}
+<section>
+    <p>{{ objetivo.descricao|linebreaksbr }}</p>
+    <p>Status atual: <strong>{{ objetivo.get_status_display }}</strong></p>
+    <form method="post">
+        {% csrf_token %}
+        <input type="hidden" name="acao" value="status">
+        <input type="hidden" name="objetivo_id" value="{{ objetivo.pk }}">
+        {{ form_status.as_p }}
+        <button type="submit">Atualizar status</button>
+    </form>
+</section>
+{% empty %}
+<p>Nenhum objetivo cadastrado.</p>
+{% endfor %}
+
+<h2>Novo objetivo</h2>
+<form method="post">
+    {% csrf_token %}
+    <input type="hidden" name="acao" value="cadastrar">
+    {{ form_novo.as_p }}
+    <button type="submit">Cadastrar objetivo</button>
+</form>
+{% endblock %}

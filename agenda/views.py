@@ -1,11 +1,12 @@
 from datetime import timedelta
 from uuid import uuid4
 from django.http import HttpResponseBadRequest
-from .forms import ConsultaForm, HorarioIndividualForm, HorariosLoteForm, LoginForm, ProfissionalFormCadastro, PacienteFormCadastro, ProfissionalFormUpdate,TratamentoFormCadastro
-from .models import Consulta
-from .services import agendar_consulta, criar_horario_individual, criar_horarios_lote, horarios_futuros, intervalo_semana, agrupar_por_dia
+from .forms import ConsultaForm, HorarioIndividualForm, HorariosLoteForm, LoginForm, ProfissionalFormCadastro, PacienteFormCadastro, ProfissionalFormUpdate,TratamentoFormCadastro,PacienteFormUpdate, GestaoObjetivosForm, StatusObjetivoForm
+from .models import Consulta, Tratamento
+from .services import agendar_consulta, criar_horario_individual, criar_horarios_lote, horarios_futuros, intervalo_semana, agrupar_por_dia, ChaveIdempotenciaReutilizada, ConflitoAgendamento, agendar_consulta, agendamento_ja_processado
 from .decorators import profissional_required
 from django.core.exceptions import ValidationError
+from django.db.models import F, ValidationError
 from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib import messages
 from django.contrib.auth import authenticate, login, logout
@@ -62,8 +63,10 @@ def cadastroProfissional(req):
 
 @profissional_required
 def cadastroTratamento(req):
+    # ?paciente=<id> apenas pré-seleciona; o form só aceita pacientes do profissional.
     form = TratamentoFormCadastro(
         req.POST if req.method == "POST" else None,
+        initial={"paciente": req.GET.get("paciente")},
         profissional=req.profissional,
     )
 
@@ -72,7 +75,91 @@ def cadastroTratamento(req):
         messages.success(req, "Tratamento cadastrado")
         return redirect("cadastroTratamento")
 
-    return render(req, "cadastro.html", {"form": form})
+    return render(req, "cadastro.html", {
+        "form": form,
+        "titulo": "Cadastro de tratamento",
+        "subtitulo": "O tratamento vale para todas as sessões do paciente.",
+        "link_url": reverse("index"),
+        "link_texto": "Voltar à agenda",
+        "texto_botao": "Cadastrar",
+    })
+
+@profissional_required
+def cadastroGestaoObjetivo(req, tratamento_id):
+    # filtro contra Broken access
+    tratamento = get_object_or_404(
+        Tratamento.objects.select_related("paciente"),
+        pk=tratamento_id,
+        paciente__profissional=req.profissional,
+    )
+
+    form_novo = GestaoObjetivosForm()
+    form_status_enviado = None
+    objetivo_enviado_id = None
+
+    if req.method == "POST":
+        acao = req.POST.get("acao")
+
+        if acao == "cadastrar":
+            form_novo = GestaoObjetivosForm(req.POST)
+
+            if form_novo.is_valid():
+                objetivo = form_novo.save(commit=False)
+                objetivo.tratamento = tratamento
+                objetivo.save()
+                messages.success(req, "Objetivo cadastrado.")
+                return redirect("cadastroGestaoObjetivo", tratamento_id=tratamento.pk)
+
+        elif acao == "status":
+            objetivo_id = req.POST.get("objetivo_id", "")
+            if not objetivo_id.isdecimal():
+                return HttpResponseBadRequest("Objetivo inválido.")
+
+            objetivo = get_object_or_404(tratamento.objetivos, pk=objetivo_id)
+            objetivo_enviado_id = objetivo.pk
+            form_status_enviado = StatusObjetivoForm(
+                req.POST, auto_id=f"id_objetivo_{objetivo.pk}_%s"
+            )
+
+            # atomic
+            if form_status_enviado.is_valid():
+                atualizados = tratamento.objetivos.filter(
+                    pk=objetivo.pk,
+                    versao=form_status_enviado.cleaned_data["versao"],
+                ).update(
+                    status=form_status_enviado.cleaned_data["status"],
+                    versao=F("versao") + 1, # mantendo o controle otimista de versao
+                )
+
+                if atualizados:
+                    messages.success(req, "Status atualizado.")
+                else:
+                    messages.error(
+                        req,
+                        "O objetivo foi alterado em outro acesso. "
+                        "Confira o status atual e tente novamente.",
+                    )
+                return redirect("cadastroGestaoObjetivo", tratamento_id=tratamento.pk)
+
+        else:
+            return HttpResponseBadRequest("Ação inválida.")
+
+    objetivos = []
+    for objetivo in tratamento.objetivos.order_by("pk"):
+        if objetivo.pk == objetivo_enviado_id:
+            form_status = form_status_enviado
+        else:
+            form_status = StatusObjetivoForm(
+                initial={"status": objetivo.status, "versao": objetivo.versao},
+                auto_id=f"id_objetivo_{objetivo.pk}_%s",
+            )
+        objetivos.append((objetivo, form_status))
+
+    return render(req, "gestao_objetivos.html", {
+        "tratamento": tratamento,
+        "objetivos": objetivos,
+        "form_novo": form_novo,
+    })
 
 def loginProfissional(req):
     destino = req.POST.get("next") or req.GET.get("next") or ""
@@ -146,6 +233,26 @@ def cadastroPaciente(req):
             "link_texto": "Voltar à agenda",
             "texto_botao": "Salvar",
         })
+@profissional_required
+def pacienteUpdate(req,paciente_id):
+
+    paciente = get_object_or_404(
+        req.profissional.pacientes, id=paciente_id, profissional=req.profissional
+    )
+    form = PacienteFormUpdate(
+                req.POST if req.method == "POST" else None,
+                instance=paciente
+    )
+
+    if req.method == "POST" and form.is_valid():
+        try:
+            form.save()
+            messages.success(req, "Paciente atualizado")
+            return redirect("cadastroPaciente")
+        except ValidationError as exc:
+            form.add_error(None, exc)
+
+    return render(req, "cadastro.html", {"form": form})
 
 @profissional_required
 def agenda_profissional(req):
@@ -155,39 +262,51 @@ def agenda_profissional(req):
 def cadastro_consulta(req):
     profissional = req.profissional
     form = ConsultaForm(req.POST if req.method == 'POST' else None, profissional=profissional)
-    if req.method == 'POST' and form.is_valid():
+    chave = (
+        req.headers.get('Idempotency-Key')
+        or req.POST.get('chave_idempotencia')
+        or str(uuid4())
+    )[:255]
+    status = 200
+
+    if req.method == 'POST':
         try:
-            agendar_consulta(
-                profissional=profissional, paciente=form.cleaned_data['paciente'],
-                horario=form.cleaned_data['agenda'],
+            anterior = agendamento_ja_processado(
+                profissional=profissional, chave=chave,
+                paciente_id=req.POST.get('paciente'),
+                horario_id=req.POST.get('agenda'),
             )
-        except ValidationError as exc:
+        except ChaveIdempotenciaReutilizada as exc:
+            form.is_valid()  # necessário para poder usar add_error
             form.add_error(None, exc)
+            status = 422
         else:
-            messages.success(req, 'Consulta agendada com sucesso! O horário está ocupado.')
-            return redirect('agendaProfissional')
-    return render(req, 'consulta.html', {'profissional': profissional, 'form': form})
+            if anterior is not None:
+                messages.info(req, 'Esta consulta já havia sido agendada.')
+                return redirect('agendaProfissional')
+            if form.is_valid():
+                try:
+                    agendar_consulta(
+                        profissional=profissional,
+                        paciente=form.cleaned_data['paciente'],
+                        horario=form.cleaned_data['agenda'],
+                        chave_idempotencia=chave,
+                    )
+                except ConflitoAgendamento as exc:
+                    form.add_error(None, exc)
+                    status = 409
+                except ChaveIdempotenciaReutilizada as exc:
+                    form.add_error(None, exc)
+                    status = 422
+                except ValidationError as exc:
+                    form.add_error(None, exc)
+                else:
+                    messages.success(req, 'Consulta agendada com sucesso! O horário agora está ocupado.')
+                    return redirect('agendaProfissional')
 
-@profissional_required
-@require_POST
-def cancelamento_consulta(req, consulta_id):
-    consulta = get_object_or_404(
-        Consulta,
-        pk=consulta_id,
-        paciente__profissional=req.profissional,
-    )
-    if consulta.status == Consulta.Status.CANCELADA:
-        messages.info(req, "A consulta já está cancelada.")
-        return redirect("agendaProfissional")
-
-    if consulta.status != Consulta.Status.AGENDADA:
-        messages.info(req, "A consulta não está agendada para ser cancelada.")
-        return redirect("agendaProfissional")
-
-    consulta.status = Consulta.Status.CANCELADA
-    consulta.save(update_fields=["status"])
-    messages.success(req, "Consulta cancelada.")
-    return redirect("agendaProfissional")
+    return render(req, 'consulta.html', {
+        'profissional': profissional, 'form': form, 'chave_idempotencia': chave,
+    }, status=status)
 
 @profissional_required
 def gerenciar_horarios(req):

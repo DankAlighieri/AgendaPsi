@@ -3,11 +3,12 @@ from hashlib import sha256
 from itertools import groupby
 from zoneinfo import ZoneInfo
 from django.db import IntegrityError, transaction
-from django.db.models import Exists, OuterRef
+from django.db.models import Exists, OuterRef, Subquery
 from django.core.exceptions import ValidationError
 from django.utils import timezone
 from datetime import time, timedelta
-from .models import Agenda, Consulta, LoteAgenda
+from uuid import NAMESPACE_URL, uuid5
+from .models import Agenda, Consulta, LoteAgenda, Tratamento, OutboxEvent, RequisicaoIdempotente
 
 
 HORAS_ATENDIMENTO = (8, 9, 10, 11, 14, 15, 16, 17)
@@ -39,17 +40,33 @@ def horarios_padrao(profissional):
 
 
 def horarios_futuros(profissional):
-    """Todos os horários futuros (grade e manuais), marcando os reservados."""
+    """Todos os horários futuros (grade e manuais), marcando os reservados.
+
+    Nos reservados, `paciente_reservado_id` indica o paciente da consulta e
+    `tratamento_ativo_id`, o tratamento ativo mais recente dele (ou None).
+    """
     horarios_padrao(profissional)
     consultas_ativas = Consulta.objects.filter(
         paciente__profissional=profissional,
         data_hora=OuterRef('data_hora'),
     ).exclude(status=Consulta.Status.CANCELADA)
+    # As condições sobre a consulta ficam no mesmo filter() para valerem
+    # para a mesma consulta do paciente.
+    tratamentos_ativos = Tratamento.objects.filter(
+        ativo=True,
+        paciente__profissional=profissional,
+        paciente__consultas__data_hora=OuterRef('data_hora'),
+        paciente__consultas__status__in=[
+            Consulta.Status.AGENDADA, Consulta.Status.REALIZADA,
+        ],
+    ).order_by('-data_inicio', '-pk')
     return Agenda.objects.filter(
         profissional=profissional,
         data_hora__gt=timezone.now(),
     ).annotate(
-        reservado=Exists(consultas_ativas)
+        reservado=Exists(consultas_ativas),
+        paciente_reservado_id=Subquery(consultas_ativas.values('paciente_id')[:1]),
+        tratamento_ativo_id=Subquery(tratamentos_ativos.values('pk')[:1]),
     ).order_by('data_hora')
 
 
@@ -88,11 +105,63 @@ def agrupar_por_dia(horarios):
         })
     return dias
 
+class ConflitoAgendamento(ValidationError):
+    """Horário já ocupado (RN02). A view responde 409."""
 
-def agendar_consulta(*, profissional, paciente, horario):
-    """Reserva o horário localmente. A integração com Google Agenda é futura."""
+
+class ChaveIdempotenciaReutilizada(ValidationError):
+    """Mesma Idempotency-Key com dados diferentes. A view responde 422."""
+
+
+def google_event_id_para(consulta_id):
+    # Google aceita 5-1024 caracteres em base32hex (0-9, a-v); hex cabe nisso.
+    return uuid5(NAMESPACE_URL, f'agenda:consulta:{consulta_id}').hex
+
+def _consulta_da_chave(profissional, chave, payload_hash):
+    registro = (
+        RequisicaoIdempotente.objects
+        .select_related('consulta')
+        .filter(profissional=profissional, escopo="agendar_consulta", chave=chave)
+        .first()
+    )
+    if registro is None:
+        return None
+    if registro.payload_hash != payload_hash:
+        raise ChaveIdempotenciaReutilizada('Esta chave já foi usada com outros dados.')
+    return registro.consulta
+
+def _hash_agendamento(paciente_id, horario_id):
+    return sha256(f'{paciente_id}|{horario_id}'.encode()).hexdigest()
+
+
+def agendamento_ja_processado(*, profissional, chave, paciente_id, horario_id):
+    """Replay de uma chave já concluída. Devolve None se a chave é nova."""
+    if not chave:
+        return None
+    try:
+        paciente_id, horario_id = int(paciente_id), int(horario_id)
+    except (TypeError, ValueError):
+        return None  # o formulário rejeita esses valores
+    return _consulta_da_chave(
+        profissional, chave, _hash_agendamento(paciente_id, horario_id)
+    )
+
+def agendar_consulta(*, profissional, paciente, horario, chave_idempotencia=None):
+    """Reserva o horário e grava o evento do Google na outbox, na mesma transação."""
+    payload_hash = _hash_agendamento(paciente.pk, horario.pk)
+
     try:
         with transaction.atomic():
+            registro = None
+            if chave_idempotencia:
+                # O índice único serializa requisições concorrentes com a mesma
+                # chave: a segunda espera a primeira terminar.
+                registro = RequisicaoIdempotente.objects.create(
+                    profissional=profissional, escopo="agendar_consulta",
+                    chave=chave_idempotencia, payload_hash=payload_hash,
+                )
+
+            # RN01: horário e paciente resolvidos no escopo do profissional.
             horario = Agenda.objects.select_for_update().get(
                 pk=horario.pk, profissional=profissional
             )
@@ -100,17 +169,49 @@ def agendar_consulta(*, profissional, paciente, horario):
                 raise ValidationError('Selecione um cliente deste psicólogo.')
             if horario.data_hora <= timezone.now():
                 raise ValidationError('Selecione um horário no futuro.')
+
+            # RN02: com o lock, a checagem abaixo é confiável (inclui consulta legada).
+            ocupado = Consulta.objects.filter(
+                paciente__profissional=profissional, data_hora=horario.data_hora,
+            ).exclude(status=Consulta.Status.CANCELADA).exists()
+            if ocupado:
+                raise ConflitoAgendamento(
+                    'Este horário já está ocupado. Selecione outro horário.'
+                )
+
+            # RN03: data e hora vêm sempre do horário, nunca da requisição.
             consulta = Consulta(
-                paciente=paciente, agenda=horario, data_hora=horario.data_hora
+                paciente=paciente, agenda=horario, data_hora=horario.data_hora,
+                google_sync_status=Consulta.SyncStatusGoogleCalendar.PENDENTE,
             )
-            # A restrição no banco também impede reservas simultâneas.
             consulta.save()
+            consulta.google_event_id = google_event_id_para(consulta.pk)
+            Consulta.objects.filter(pk=consulta.pk).update(
+                google_event_id=consulta.google_event_id
+            )
+
+            OutboxEvent.objects.create(
+                tipo=OutboxEvent.Tipo.CREATE_EVENT,
+                consulta=consulta,
+                payload={'google_event_id': consulta.google_event_id},
+            )
+
+            if registro:
+                registro.consulta = consulta
+                registro.save(update_fields=['consulta'])
             return consulta
+
     except Agenda.DoesNotExist as exc:
         raise ValidationError('Horário indisponível para este psicólogo.') from exc
     except IntegrityError as exc:
-        raise ValidationError('Este horário já está ocupado. Selecione outro horário.') from exc
-
+        # Pode ser a chave repetida (replay) ou o índice parcial (corrida).
+        if chave_idempotencia:
+            anterior = _consulta_da_chave(profissional, chave_idempotencia, payload_hash)
+            if anterior is not None:
+                return anterior
+        raise ConflitoAgendamento(
+            'Este horário já está ocupado. Selecione outro horário.'
+        ) from exc
 
 def _data_hora_local(data, hora):
     zona = ZoneInfo('America/Sao_Paulo')
