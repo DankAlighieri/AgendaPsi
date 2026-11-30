@@ -7,7 +7,7 @@ from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.core.management import call_command
 from django.db import IntegrityError, transaction
-from django.test import TestCase
+from django.test import Client, TestCase
 from django.urls import reverse
 from django.utils import timezone
 
@@ -488,6 +488,104 @@ class AgendamentoTests(TestCase):
         self.assertFalse(self.horario.ocupado)
         self.reservar()
         self.assertEqual(Consulta.objects.count(), 2)
+
+    def test_view_cancela_consulta_e_libera_horario(self):
+        consulta = self.reservar()
+
+        response = self.client.post(
+            reverse('cancelamentoConsulta', args=[consulta.pk])
+        )
+
+        self.assertRedirects(response, reverse('agendaProfissional'))
+        consulta.refresh_from_db()
+        self.assertEqual(consulta.status, Consulta.Status.CANCELADA)
+        self.assertFalse(self.horario.ocupado)
+
+        self.reservar()
+        self.assertEqual(Consulta.objects.count(), 2)
+
+    def test_view_cancelar_consulta_repetidamente_e_idempotente(self):
+        consulta = self.reservar()
+        url = reverse('cancelamentoConsulta', args=[consulta.pk])
+
+        primeira_resposta = self.client.post(url)
+        segunda_resposta = self.client.post(url)
+
+        self.assertRedirects(primeira_resposta, reverse('agendaProfissional'))
+        self.assertRedirects(segunda_resposta, reverse('agendaProfissional'))
+        consulta.refresh_from_db()
+        self.assertEqual(consulta.status, Consulta.Status.CANCELADA)
+        self.assertEqual(Consulta.objects.count(), 1)
+
+    def test_view_nao_cancela_consulta_de_outro_profissional(self):
+        horario_outro = Agenda.objects.create(
+            profissional=self.outro,
+            data_hora=self.horario.data_hora,
+        )
+        consulta_outro = agendar_consulta(
+            profissional=self.outro,
+            paciente=self.outro_paciente,
+            horario=horario_outro,
+        )
+
+        response = self.client.post(
+            reverse('cancelamentoConsulta', args=[consulta_outro.pk])
+        )
+
+        self.assertEqual(response.status_code, 404)
+        consulta_outro.refresh_from_db()
+        self.assertEqual(consulta_outro.status, Consulta.Status.AGENDADA)
+
+    def test_view_cancelamento_aceita_apenas_post(self):
+        consulta = self.reservar()
+
+        response = self.client.get(
+            reverse('cancelamentoConsulta', args=[consulta.pk])
+        )
+
+        self.assertEqual(response.status_code, 405)
+        consulta.refresh_from_db()
+        self.assertEqual(consulta.status, Consulta.Status.AGENDADA)
+
+    def test_view_cancelamento_exige_profissional_autenticado(self):
+        consulta = self.reservar()
+        url = reverse('cancelamentoConsulta', args=[consulta.pk])
+        self.client.logout()
+
+        response = self.client.post(url)
+
+        self.assertRedirects(
+            response,
+            f'{reverse("login")}?next={url}',
+        )
+        consulta.refresh_from_db()
+        self.assertEqual(consulta.status, Consulta.Status.AGENDADA)
+
+    def test_view_cancelamento_rejeita_post_sem_token_csrf(self):
+        consulta = self.reservar()
+        client = Client(enforce_csrf_checks=True)
+        client.force_login(self.user)
+
+        response = client.post(
+            reverse('cancelamentoConsulta', args=[consulta.pk])
+        )
+
+        self.assertEqual(response.status_code, 403)
+        consulta.refresh_from_db()
+        self.assertEqual(consulta.status, Consulta.Status.AGENDADA)
+
+    def test_view_nao_cancela_consulta_realizada(self):
+        consulta = self.reservar()
+        consulta.status = Consulta.Status.REALIZADA
+        consulta.save()
+
+        response = self.client.post(
+            reverse('cancelamentoConsulta', args=[consulta.pk])
+        )
+
+        self.assertRedirects(response, reverse('agendaProfissional'))
+        consulta.refresh_from_db()
+        self.assertEqual(consulta.status, Consulta.Status.REALIZADA)
 
     def test_consulta_legada_tambem_bloqueia_horario(self):
         Consulta.objects.create(paciente=self.paciente, data_hora=self.horario.data_hora)
