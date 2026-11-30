@@ -14,5 +14,6 @@
     {% csrf_token %}
     {{ form.as_p }}
     <button type="submit">Agendar consulta</button>
+    <input type="hidden" name="chave_idempotencia" value="{{ chave_idempotencia }}">
 </form>
 {% endblock %}
