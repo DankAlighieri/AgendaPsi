@@ -3,12 +3,12 @@ from hashlib import sha256
 from itertools import groupby
 from zoneinfo import ZoneInfo
 from django.db import IntegrityError, transaction
-from django.db.models import Exists, OuterRef
+from django.db.models import Exists, OuterRef, Subquery
 from django.core.exceptions import ValidationError
 from django.utils import timezone
 from datetime import time, timedelta
 from uuid import NAMESPACE_URL, uuid5
-from .models import Agenda, Consulta, LoteAgenda, OutboxEvent, RequisicaoIdempotente
+from .models import Agenda, Consulta, LoteAgenda, Tratamento, OutboxEvent, RequisicaoIdempotente
 
 
 HORAS_ATENDIMENTO = (8, 9, 10, 11, 14, 15, 16, 17)
@@ -40,17 +40,33 @@ def horarios_padrao(profissional):
 
 
 def horarios_futuros(profissional):
-    """Todos os horários futuros (grade e manuais), marcando os reservados."""
+    """Todos os horários futuros (grade e manuais), marcando os reservados.
+
+    Nos reservados, `paciente_reservado_id` indica o paciente da consulta e
+    `tratamento_ativo_id`, o tratamento ativo mais recente dele (ou None).
+    """
     horarios_padrao(profissional)
     consultas_ativas = Consulta.objects.filter(
         paciente__profissional=profissional,
         data_hora=OuterRef('data_hora'),
     ).exclude(status=Consulta.Status.CANCELADA)
+    # As condições sobre a consulta ficam no mesmo filter() para valerem
+    # para a mesma consulta do paciente.
+    tratamentos_ativos = Tratamento.objects.filter(
+        ativo=True,
+        paciente__profissional=profissional,
+        paciente__consultas__data_hora=OuterRef('data_hora'),
+        paciente__consultas__status__in=[
+            Consulta.Status.AGENDADA, Consulta.Status.REALIZADA,
+        ],
+    ).order_by('-data_inicio', '-pk')
     return Agenda.objects.filter(
         profissional=profissional,
         data_hora__gt=timezone.now(),
     ).annotate(
-        reservado=Exists(consultas_ativas)
+        reservado=Exists(consultas_ativas),
+        paciente_reservado_id=Subquery(consultas_ativas.values('paciente_id')[:1]),
+        tratamento_ativo_id=Subquery(tratamentos_ativos.values('pk')[:1]),
     ).order_by('data_hora')
 
 
