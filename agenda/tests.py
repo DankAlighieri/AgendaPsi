@@ -22,8 +22,8 @@ from .services import (
 )
 from .models import Profissional, Paciente
 from .forms import ConsultaForm,PacienteFormCadastro, ProfissionalFormCadastro, ProfissionalFormUpdate,TratamentoFormCadastro
-from .models import Agenda, Consulta, Paciente, Profissional,Tratamento
-from .services import agendar_consulta, horarios_padrao
+from .models import Agenda, Consulta, Paciente, Profissional,Tratamento, ObjetivoTerapeutico
+from .services import agendar_consulta, horarios_padrao, horarios_futuros
 from agenda.models import Paciente
 from agenda.views import cadastroPaciente
 
@@ -846,6 +846,306 @@ class IsolamentoTests(TestCase):
         })
         self.bruno.refresh_from_db()
         self.assertEqual(self.bruno.email, 'bruno@example.com')
+
+
+class GestaoObjetivosTests(TestCase):
+    """US22: cadastro de objetivos terapêuticos e atualização de status."""
+
+    def setUp(self):
+        self.ana = criar_profissional('ana', '0211111')
+        self.bruno = criar_profissional('bruno', '0222222')
+        self.tratamento = self.criar_tratamento(self.ana)
+        self.objetivo = self.criar_objetivo(self.tratamento, 'Reduzir ansiedade')
+        self.tratamento_bruno = self.criar_tratamento(self.bruno)
+        self.objetivo_bruno = self.criar_objetivo(self.tratamento_bruno, 'Objetivo sigiloso')
+        self.client.force_login(self.ana.user)
+        self.url = self.rota(self.tratamento)
+
+    def criar_tratamento(self, profissional):
+        paciente = Paciente.objects.create(
+            profissional=profissional, nome=f'Paciente de {profissional.nome}',
+            telefone='87988887777',
+        )
+        return Tratamento.objects.create(
+            paciente=paciente, data_inicio=timezone.localdate(),
+            frequencia=Tratamento.Frequencia.SEMANAL,
+        )
+
+    def criar_objetivo(self, tratamento, descricao):
+        return ObjetivoTerapeutico.objects.create(tratamento=tratamento, descricao=descricao)
+
+    def rota(self, tratamento):
+        return reverse('cadastroGestaoObjetivo', args=[tratamento.pk])
+
+    def mudar_status(self, objetivo_id, status='CONCLUIDO', versao=0, url=None):
+        return self.client.post(url or self.url, {
+            'acao': 'status', 'objetivo_id': objetivo_id,
+            'status': status, 'versao': versao,
+        })
+
+    def assertIntacto(self, objetivo):
+        objetivo.refresh_from_db()
+        self.assertEqual(
+            (objetivo.status, objetivo.versao),
+            (ObjetivoTerapeutico.Status.PENDENTE, 0),
+        )
+
+    def test_exige_login(self):
+        self.client.logout()
+        response = self.client.get(self.url)
+        self.assertRedirects(
+            response, f"{reverse('login')}?next={self.url}",
+        )
+
+    def test_lista_somente_objetivos_do_tratamento_com_ids_unicos(self):
+        segundo = self.criar_objetivo(self.tratamento, 'Melhorar o sono')
+        response = self.client.get(self.url)
+        self.assertContains(response, 'Reduzir ansiedade')
+        self.assertContains(response, 'Melhorar o sono')
+        self.assertNotContains(response, 'Objetivo sigiloso')
+        for objetivo in (self.objetivo, segundo):
+            self.assertContains(response, f'id="id_objetivo_{objetivo.pk}_status"', count=1)
+
+    def test_cadastra_varios_objetivos_pendentes(self):
+        for descricao in ('Primeiro novo', 'Segundo novo'):
+            response = self.client.post(self.url, {'acao': 'cadastrar', 'descricao': descricao})
+            self.assertRedirects(response, self.url)
+        self.assertEqual(self.tratamento.objetivos.count(), 3)
+        self.assertFalse(
+            self.tratamento.objetivos.exclude(status=ObjetivoTerapeutico.Status.PENDENTE).exists()
+        )
+
+    def test_cadastro_ignora_tratamento_e_status_enviados(self):
+        self.client.post(self.url, {
+            'acao': 'cadastrar', 'descricao': 'Novo',
+            'tratamento': self.tratamento_bruno.pk, 'status': 'CONCLUIDO',
+        })
+        novo = ObjetivoTerapeutico.objects.get(descricao='Novo')
+        self.assertEqual(novo.tratamento, self.tratamento)
+        self.assertEqual(novo.status, ObjetivoTerapeutico.Status.PENDENTE)
+
+    def test_nao_cadastra_sem_descricao(self):
+        response = self.client.post(self.url, {'acao': 'cadastrar', 'descricao': ' '})
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('descricao', response.context['form_novo'].errors)
+        self.assertEqual(self.tratamento.objetivos.count(), 1)
+
+    def test_transicoes_livres_entre_os_status(self):
+        for versao, status in enumerate(('ANDAMENTO', 'CONCLUIDO', 'PENDENTE')):
+            with self.subTest(status=status):
+                response = self.mudar_status(self.objetivo.pk, status, versao)
+                self.assertRedirects(response, self.url)
+                self.objetivo.refresh_from_db()
+                self.assertEqual(
+                    (self.objetivo.status, self.objetivo.versao), (status, versao + 1),
+                )
+
+    def test_status_invalido_e_rejeitado(self):
+        response = self.mudar_status(self.objetivo.pk, 'XYZ')
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'errorlist')
+        self.assertIntacto(self.objetivo)
+
+    def test_segunda_atualizacao_da_mesma_versao_e_rejeitada(self):
+        self.mudar_status(self.objetivo.pk, 'CONCLUIDO')
+        response = self.client.post(self.url, {
+            'acao': 'status', 'objetivo_id': self.objetivo.pk,
+            'status': 'ANDAMENTO', 'versao': 0,
+        }, follow=True)
+        self.assertContains(response, 'alterado em outro acesso')
+        self.objetivo.refresh_from_db()
+        self.assertEqual((self.objetivo.status, self.objetivo.versao), ('CONCLUIDO', 1))
+
+    def test_objetivos_distintos_nao_se_bloqueiam(self):
+        segundo = self.criar_objetivo(self.tratamento, 'Melhorar o sono')
+        self.mudar_status(self.objetivo.pk)
+        self.mudar_status(segundo.pk)
+        segundo.refresh_from_db()
+        self.assertEqual((segundo.status, segundo.versao), ('CONCLUIDO', 1))
+
+    def test_tratamento_de_outro_profissional_responde_404(self):
+        url = self.rota(self.tratamento_bruno)
+        self.assertEqual(self.client.get(url).status_code, 404)
+        response = self.client.post(url, {'acao': 'cadastrar', 'descricao': 'Invasão'})
+        self.assertEqual(response.status_code, 404)
+        response = self.mudar_status(self.objetivo_bruno.pk, url=url)
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(self.tratamento_bruno.objetivos.count(), 1)
+        self.assertIntacto(self.objetivo_bruno)
+
+    def test_objetivo_de_outro_profissional_no_proprio_tratamento_responde_404(self):
+        response = self.mudar_status(self.objetivo_bruno.pk)
+        self.assertEqual(response.status_code, 404)
+        self.assertIntacto(self.objetivo_bruno)
+
+    def test_tratamento_inexistente_ou_sem_paciente_responde_404(self):
+        sem_paciente = Tratamento.objects.create(
+            data_inicio=timezone.localdate(), frequencia=Tratamento.Frequencia.SEMANAL,
+        )
+        for url in (self.rota(sem_paciente), reverse('cadastroGestaoObjetivo', args=[999999])):
+            with self.subTest(url=url):
+                self.assertEqual(self.client.get(url).status_code, 404)
+
+    def test_entradas_adulteradas_nao_alteram_dados(self):
+        for valor in ('', 'abc', '-1'):
+            with self.subTest(objetivo_id=valor):
+                self.assertEqual(self.mudar_status(valor).status_code, 400)
+        self.assertEqual(self.mudar_status('9' * 30).status_code, 404)
+        self.assertLess(self.mudar_status(self.objetivo.pk, versao='9' * 30).status_code, 500)
+        self.assertEqual(self.client.post(self.url, {'acao': 'outra'}).status_code, 400)
+        self.assertIntacto(self.objetivo)
+
+
+class LinkHorarioOcupadoTests(TestCase):
+    """Links dos horários ocupados da agenda para o tratamento do paciente."""
+
+    def setUp(self):
+        self.ana = criar_profissional('ana', '0211111')
+        self.paciente = self.criar_paciente(self.ana)
+        # Amanhã às 10h07: não colide com a grade e o horário seguinte fica no mesmo dia.
+        self.quando = timezone.make_aware(datetime.combine(
+            timezone.localdate() + timedelta(days=1), time(10, 7),
+        ))
+        self.horario = self.criar_horario(self.ana, self.quando)
+        self.client.force_login(self.ana.user)
+
+    def criar_paciente(self, profissional, nome='Paciente'):
+        return Paciente.objects.create(
+            profissional=profissional, nome=nome, telefone='87988887777',
+        )
+
+    def criar_horario(self, profissional, data_hora):
+        return Agenda.objects.create(profissional=profissional, data_hora=data_hora)
+
+    def criar_tratamento(self, paciente, dias_atras=0, ativo=True):
+        return Tratamento.objects.create(
+            paciente=paciente, ativo=ativo,
+            frequencia=Tratamento.Frequencia.SEMANAL,
+            data_inicio=timezone.localdate() - timedelta(days=dias_atras),
+        )
+
+    def agendar(self, paciente, horario=None, status=Consulta.Status.AGENDADA):
+        horario = horario or self.horario
+        return Consulta.objects.create(
+            paciente=paciente, agenda=horario,
+            data_hora=horario.data_hora, status=status,
+        )
+
+    def anotado(self, horario=None):
+        return horarios_futuros(self.ana).get(pk=(horario or self.horario).pk)
+
+    def pagina_da_semana(self):
+        semana = timezone.localdate(self.quando).isoformat()
+        return self.client.get(reverse('index'), {'semana': semana})
+
+    def rota_objetivos(self, tratamento):
+        return reverse('cadastroGestaoObjetivo', args=[tratamento.pk])
+
+    def rota_cadastro(self, paciente):
+        return f"{reverse('cadastroTratamento')}?paciente={paciente.pk}"
+
+    def dados_tratamento(self, paciente):
+        return {
+            'paciente': paciente.pk,
+            'frequencia': Tratamento.Frequencia.SEMANAL,
+            'data_inicio': timezone.localdate().isoformat(),
+        }
+
+    def test_abre_o_tratamento_ativo_mais_recente(self):
+        self.criar_tratamento(self.paciente, dias_atras=30)
+        recente = self.criar_tratamento(self.paciente, dias_atras=1)
+        self.criar_tratamento(self.paciente, ativo=False)
+        self.agendar(self.paciente)
+        url = self.rota_objetivos(recente)
+        self.assertEqual(self.anotado().tratamento_ativo_id, recente.pk)
+        self.assertContains(self.pagina_da_semana(), f'href="{url}"', count=1)
+        self.assertEqual(self.client.get(url).status_code, 200)
+
+    def test_consulta_realizada_tambem_tem_link(self):
+        tratamento = self.criar_tratamento(self.paciente)
+        self.agendar(self.paciente, status=Consulta.Status.REALIZADA)
+        self.assertEqual(self.anotado().tratamento_ativo_id, tratamento.pk)
+
+    def test_sem_tratamento_ativo_leva_ao_cadastro(self):
+        self.criar_tratamento(self.paciente, ativo=False)
+        self.agendar(self.paciente)
+        self.assertTrue(self.anotado().reservado)
+        self.assertIsNone(self.anotado().tratamento_ativo_id)
+        response = self.pagina_da_semana()
+        self.assertContains(response, f'href="{self.rota_cadastro(self.paciente)}"', count=1)
+        self.assertNotContains(response, '/objetivos/')
+
+    def test_horario_com_consulta_cancelada_fica_livre_e_sem_link(self):
+        self.criar_tratamento(self.paciente)
+        self.agendar(self.paciente, status=Consulta.Status.CANCELADA)
+        self.assertFalse(self.anotado().reservado)
+        self.assertIsNone(self.anotado().paciente_reservado_id)
+        self.assertIsNone(self.anotado().tratamento_ativo_id)
+        response = self.pagina_da_semana()
+        self.assertNotContains(response, '/objetivos/')
+        self.assertNotContains(response, '?paciente=')
+
+    def test_ignora_o_paciente_que_cancelou(self):
+        outro = self.criar_paciente(self.ana, 'Outro')
+        self.criar_tratamento(self.paciente)
+        self.agendar(self.paciente, status=Consulta.Status.CANCELADA)
+        tratamento = self.criar_tratamento(outro, dias_atras=10)
+        self.agendar(outro)
+        self.assertEqual(self.anotado().paciente_reservado_id, outro.pk)
+        self.assertEqual(self.anotado().tratamento_ativo_id, tratamento.pk)
+
+    def test_cancelamento_vale_so_para_o_proprio_horario(self):
+        tratamento = self.criar_tratamento(self.paciente)
+        seguinte = self.criar_horario(self.ana, self.quando + timedelta(hours=1))
+        self.agendar(self.paciente, status=Consulta.Status.CANCELADA)
+        self.agendar(self.paciente, horario=seguinte)
+        self.assertIsNone(self.anotado().tratamento_ativo_id)
+        self.assertEqual(self.anotado(seguinte).tratamento_ativo_id, tratamento.pk)
+
+    def test_cadastro_preseleciona_o_paciente(self):
+        response = self.client.get(self.rota_cadastro(self.paciente))
+        self.assertContains(response, f'<option value="{self.paciente.pk}" selected>')
+        self.assertContains(response, 'Voltar à agenda')
+        self.assertContains(response, '>Cadastrar</button>')
+
+    def test_tratamento_cadastrado_vale_para_todas_as_sessoes(self):
+        seguinte = self.criar_horario(self.ana, self.quando + timedelta(hours=1))
+        self.agendar(self.paciente)
+        self.agendar(self.paciente, horario=seguinte)
+        url = self.rota_cadastro(self.paciente)
+        self.assertContains(self.pagina_da_semana(), f'href="{url}"', count=2)
+        self.client.post(url, self.dados_tratamento(self.paciente))
+        destino = self.rota_objetivos(Tratamento.objects.get())
+        response = self.pagina_da_semana()
+        self.assertContains(response, f'href="{destino}"', count=2)
+        self.assertNotContains(response, '?paciente=')
+
+    def test_nao_usa_dados_de_outro_profissional(self):
+        bruno = criar_profissional('bruno', '0222222')
+        alheio = self.criar_paciente(bruno, 'Paciente Sigiloso')
+        tratamento_alheio = self.criar_tratamento(alheio)
+        self.agendar(alheio, horario=self.criar_horario(bruno, self.quando))
+        self.agendar(self.paciente)
+        self.assertEqual(self.anotado().paciente_reservado_id, self.paciente.pk)
+        self.assertIsNone(self.anotado().tratamento_ativo_id)
+        response = self.pagina_da_semana()
+        self.assertNotContains(response, self.rota_objetivos(tratamento_alheio))
+        self.assertNotContains(response, f'?paciente={alheio.pk}"')
+
+    def test_parametro_alheio_ou_invalido_nao_seleciona_nem_cadastra(self):
+        bruno = criar_profissional('bruno', '0222222')
+        alheio = self.criar_paciente(bruno, 'Paciente Sigiloso')
+        base = reverse('cadastroTratamento')
+        for valor in (alheio.pk, 'abc', '', '9' * 30):
+            with self.subTest(paciente=valor):
+                response = self.client.get(base, {'paciente': valor})
+                self.assertNotContains(response, 'Paciente Sigiloso')
+                self.assertNotContains(response, f'<option value="{self.paciente.pk}" selected>')
+        response = self.client.post(
+            self.rota_cadastro(alheio), self.dados_tratamento(alheio),
+        )
+        self.assertIn('paciente', response.context['form'].errors)
+        self.assertFalse(Tratamento.objects.exists())
 
 
 class PacienteOpcionaisTests(TestCase):
