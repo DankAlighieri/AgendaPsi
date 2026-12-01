@@ -133,7 +133,7 @@ class Consulta(models.Model):
         default=SyncStatusGoogleCalendar.PENDENTE
     )
 
-    # Aumenta a cada remarcação: controle otimista e ordem dos eventos da outbox.
+    # Aumenta a cada remarcação ou cancelamento: controle otimista e ordem da outbox.
     versao = models.PositiveIntegerField(default=0)
 
     class Meta:
@@ -282,11 +282,13 @@ class OutboxEvent(models.Model):
     class Tipo(models.TextChoices):
         CREATE_EVENT = 'CREATE_EVENT', 'Criar evento no Google Calendar'
         UPDATE_EVENT = 'UPDATE_EVENT', 'Atualizar evento no Google Calendar'
+        DELETE_EVENT = 'DELETE_EVENT', 'Excluir evento no Google Calendar'
 
     class Status(models.TextChoices):
         PENDENTE = 'PENDENTE', 'Pendente'
         PROCESSADO = 'PROCESSADO', 'Processado'
         FALHA = 'FALHA', 'Falha definitiva'
+        ANULADO = 'ANULADO', 'Anulado'
 
     tipo = models.CharField(max_length=20, choices=Tipo.choices)
     consulta = models.ForeignKey(
@@ -315,6 +317,11 @@ class OutboxEvent(models.Model):
                 fields=['consulta', 'versao'],
                 condition=models.Q(tipo='UPDATE_EVENT'),
                 name='outbox_update_event_unico_por_versao',
+            ),
+            models.UniqueConstraint(
+                fields=['consulta', 'versao'],
+                condition=models.Q(tipo='DELETE_EVENT'),
+                name='outbox_delete_event_unico_por_versao',
             ),
         ]
         indexes = [
