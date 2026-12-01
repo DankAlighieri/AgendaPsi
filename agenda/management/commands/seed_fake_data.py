@@ -12,6 +12,7 @@ from agenda.models import (
     Consulta,
     ObjetivoTerapeutico,
     ObservacaoConsulta,
+    OutboxEvent,
     Paciente,
     Profissional,
     Tratamento,
@@ -97,7 +98,7 @@ class Command(BaseCommand):
     def _limpar(self):
         # A ordem respeita as chaves protegidas (PROTECT).
         for modelo in (
-            ObjetivoTerapeutico, ObservacaoConsulta, Atividade,
+            OutboxEvent, ObjetivoTerapeutico, ObservacaoConsulta, Atividade,
             Tratamento, Consulta, Paciente,
         ):
             modelo.objects.all().delete()

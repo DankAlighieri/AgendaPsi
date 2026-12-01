@@ -3,12 +3,15 @@ from hashlib import sha256
 from itertools import groupby
 from zoneinfo import ZoneInfo
 from django.db import IntegrityError, transaction
-from django.db.models import Exists, F, OuterRef, Subquery
+from django.db.models import Exists, F, OuterRef, ProtectedError, Subquery
 from django.core.exceptions import ValidationError
 from django.utils import timezone
 from datetime import time, timedelta
 from uuid import NAMESPACE_URL, uuid5
-from .models import Agenda, Consulta, LoteAgenda, Tratamento, OutboxEvent, RequisicaoIdempotente
+from .models import (
+    Agenda, Atividade, Consulta, LoteAgenda, ObservacaoConsulta, OutboxEvent,
+    Paciente, RequisicaoIdempotente, Tratamento,
+)
 
 
 HORAS_ATENDIMENTO = (8, 9, 10, 11, 14, 15, 16, 17)
@@ -167,6 +170,12 @@ def agendar_consulta(*, profissional, paciente, horario, chave_idempotencia=None
             )
             if paciente.profissional_id != profissional.pk:
                 raise ValidationError('Selecione um cliente deste psicólogo.')
+            # Relido com lock: o paciente pode ter sido inativado ou excluído.
+            ativo = Paciente.objects.select_for_update().filter(
+                pk=paciente.pk, status=Paciente.Status.ATIVO,
+            ).first()
+            if ativo is None:
+                raise ValidationError('Este paciente não está ativo.')
             if horario.data_hora <= timezone.now():
                 raise ValidationError('Selecione um horário no futuro.')
 
@@ -231,6 +240,11 @@ def remarcar_consulta(*, profissional, consulta_id, horario, versao):
             )
             if consulta.status != Consulta.Status.AGENDADA:
                 raise ValidationError('Só consultas agendadas podem ser remarcadas.')
+            # Impede que uma consulta passada de paciente inativo volte à agenda.
+            if consulta.paciente.status == Paciente.Status.INATIVO:
+                raise ValidationError(
+                    'Consultas de paciente inativo não podem ser remarcadas.'
+                )
 
             # evitar deadlock
             ids = {horario.pk, consulta.agenda_id} - {None}
@@ -300,6 +314,38 @@ def remarcar_consulta(*, profissional, consulta_id, horario, versao):
         ) from exc
 
 
+def _encerrar_eventos_google(consulta, *, versao):
+    """Anula os envios pendentes e, se preciso, pede a exclusão no Google.
+
+    Deve rodar dentro de uma transação. Devolve True se há uma exclusão a enviar.
+    """
+    eventos = list(consulta.outbox.select_for_update().order_by('pk'))
+    # Sem nenhuma tentativa de envio, o Google não conhece a consulta:
+    # a criação pendente e a exclusão se anulam.
+    nunca_enviada = any(
+        evento.tipo == OutboxEvent.Tipo.CREATE_EVENT for evento in eventos
+    ) and all(
+        evento.tentativas == 0
+        and evento.status != OutboxEvent.Status.PROCESSADO
+        for evento in eventos
+    )
+    consulta.outbox.filter(status=OutboxEvent.Status.PENDENTE).update(
+        status=OutboxEvent.Status.ANULADO
+    )
+
+    # Consulta legada sem google_event_id não tem o que excluir.
+    if not consulta.google_event_id or nunca_enviada:
+        return False
+
+    OutboxEvent.objects.create(
+        tipo=OutboxEvent.Tipo.DELETE_EVENT,
+        consulta=consulta,
+        versao=versao,
+        payload={'google_event_id': consulta.google_event_id},
+    )
+    return True
+
+
 def cancelar_consulta(*, profissional, consulta_id):
     """Cancela a consulta, liberando o horário, e ajusta a outbox.
 
@@ -327,29 +373,7 @@ def cancelar_consulta(*, profissional, consulta_id):
                 )
             consulta.refresh_from_db()
 
-            eventos = list(consulta.outbox.select_for_update().order_by('pk'))
-            # Sem nenhuma tentativa de envio, o Google não conhece a consulta:
-            # a criação pendente e a exclusão se anulam.
-            nunca_enviada = any(
-                evento.tipo == OutboxEvent.Tipo.CREATE_EVENT for evento in eventos
-            ) and all(
-                evento.status == OutboxEvent.Status.PENDENTE
-                and evento.tentativas == 0
-                for evento in eventos
-            )
-            consulta.outbox.filter(status=OutboxEvent.Status.PENDENTE).update(
-                status=OutboxEvent.Status.ANULADO
-            )
-
-            # Consulta legada sem google_event_id não tem o que excluir.
-            excluir = bool(consulta.google_event_id) and not nunca_enviada
-            if excluir:
-                OutboxEvent.objects.create(
-                    tipo=OutboxEvent.Tipo.DELETE_EVENT,
-                    consulta=consulta,
-                    versao=consulta.versao,
-                    payload={'google_event_id': consulta.google_event_id},
-                )
+            excluir = _encerrar_eventos_google(consulta, versao=consulta.versao)
             sincronizacao = Consulta.SyncStatusGoogleCalendar
             Consulta.objects.filter(pk=consulta.pk).update(
                 google_sync_status=(
@@ -560,3 +584,126 @@ def criar_horarios_lote(
         raise
 
     return len(horarios)
+
+
+class PacienteComRegistrosClinicos(ValidationError):
+    """A exclusão apagaria histórico clínico (RN04). A view responde 409."""
+
+
+def registros_clinicos(paciente_id):
+    """Descreve os registros que impedem a exclusão; lista vazia se não houver.
+
+    Objetivos terapêuticos dependem de um tratamento, já contado aqui.
+    """
+    contagens = (
+        (Tratamento.objects.filter(paciente_id=paciente_id),
+         'tratamento', 'tratamentos'),
+        (ObservacaoConsulta.objects.filter(consulta__paciente_id=paciente_id),
+         'observação de consulta', 'observações de consulta'),
+        (Atividade.objects.filter(consulta__paciente_id=paciente_id),
+         'atividade de consulta', 'atividades de consulta'),
+    )
+    registros = []
+    for queryset, singular, plural in contagens:
+        total = queryset.count()
+        if total:
+            registros.append(f'{total} {singular if total == 1 else plural}')
+    return registros
+
+
+def _bloqueio_de_exclusao(registros):
+    return PacienteComRegistrosClinicos(
+        'Este paciente não pode ser excluído porque tem registros clínicos: '
+        f'{", ".join(registros)}.'
+    )
+
+
+def _preparar_outbox_para_exclusao(consulta, profissional):
+    """Garante o pedido de exclusão no Google antes de a consulta ser apagada."""
+    ultimo = consulta.outbox.exclude(
+        status=OutboxEvent.Status.ANULADO
+    ).order_by('pk').last()
+    # O cancelamento pode já ter pedido a exclusão: não anular nem repetir.
+    ja_pedida = (
+        consulta.status == Consulta.Status.CANCELADA
+        and ultimo is not None
+        and ultimo.tipo == OutboxEvent.Tipo.DELETE_EVENT
+        and ultimo.status != OutboxEvent.Status.FALHA
+    )
+    if not ja_pedida:
+        # versao + 1 não colide com uma exclusão anterior.
+        _encerrar_eventos_google(consulta, versao=consulta.versao + 1)
+
+    # Sem a consulta, só o payload diz de quem é o calendário.
+    for evento in consulta.outbox.filter(
+        tipo=OutboxEvent.Tipo.DELETE_EVENT, status=OutboxEvent.Status.PENDENTE,
+    ):
+        evento.payload = {**evento.payload, 'profissional_id': profissional.pk}
+        evento.save(update_fields=['payload'])
+
+
+def excluir_paciente(*, profissional, paciente_id):
+    """Apaga o paciente e suas consultas, se não houver registro clínico.
+
+    Verificação, eventos da outbox e exclusão ficam na mesma transação.
+    """
+    try:
+        with transaction.atomic():
+            # o paciente é resolvido no escopo do profissional
+            paciente = Paciente.objects.select_for_update().get(
+                pk=paciente_id, profissional=profissional
+            )
+            # O lock impede registros novos nestas consultas até o commit.
+            consultas = list(paciente.consultas.select_for_update().order_by('pk'))
+
+            registros = registros_clinicos(paciente_id)
+            if registros:
+                raise _bloqueio_de_exclusao(registros)
+
+            for consulta in consultas:
+                _preparar_outbox_para_exclusao(consulta, profissional)
+            paciente.delete()
+
+    except Paciente.DoesNotExist as exc:
+        raise ValidationError('Paciente indisponível para este psicólogo.') from exc
+    except (ProtectedError, IntegrityError) as exc:
+        # Registro criado durante a exclusão: a chave protegida barra e desfaz tudo.
+        registros = registros_clinicos(paciente_id)
+        if registros:
+            raise _bloqueio_de_exclusao(registros) from exc
+        raise
+
+
+def inativar_paciente(*, profissional, paciente_id):
+    """Inativa o paciente e cancela as consultas futuras, sem apagar nada.
+
+    Devolve quantas consultas foram canceladas, ou None se já estava inativo.
+    """
+    try:
+        with transaction.atomic():
+            # o paciente é resolvido no escopo do profissional
+            paciente = Paciente.objects.select_for_update().get(
+                pk=paciente_id, profissional=profissional
+            )
+            if paciente.status == Paciente.Status.INATIVO:
+                return None
+            paciente.status = Paciente.Status.INATIVO
+            paciente.save(update_fields=['status'])
+
+            # O lock vem antes do filtro por data: uma remarcação em andamento
+            # termina primeiro e o novo horário é considerado.
+            agendadas = list(
+                paciente.consultas.select_for_update()
+                .filter(status=Consulta.Status.AGENDADA)
+                .order_by('pk')
+            )
+            agora = timezone.now()
+            futuras = [c for c in agendadas if c.data_hora > agora]
+            for consulta in futuras:
+                cancelar_consulta(
+                    profissional=profissional, consulta_id=consulta.pk
+                )
+            return len(futuras)
+
+    except Paciente.DoesNotExist as exc:
+        raise ValidationError('Paciente indisponível para este psicólogo.') from exc

@@ -44,6 +44,17 @@ class Paciente(models.Model):
     telefone = models.CharField(max_length=20, blank=False)
     email = models.EmailField(blank=True)
 
+    class Status(models.TextChoices):
+        ATIVO = "ATIVO", "Ativo"
+        INATIVO = "INATIVO", "Inativo"
+
+    # Inativar preserva o histórico quando a exclusão é bloqueada (US07).
+    status = models.CharField(
+        max_length=7,
+        choices=Status.choices,
+        default=Status.ATIVO,
+    )
+
     class Meta:
         constraints = [
             models.CheckConstraint(
@@ -198,7 +209,7 @@ class Tratamento(models.Model):
 class Atividade(models.Model):
     consulta = models.ForeignKey(
         Consulta,
-        on_delete=models.CASCADE,
+        on_delete=models.PROTECT,
         db_column='id_consulta',
         related_name='atividades',
     )
@@ -291,8 +302,10 @@ class OutboxEvent(models.Model):
         ANULADO = 'ANULADO', 'Anulado'
 
     tipo = models.CharField(max_length=20, choices=Tipo.choices)
+    # SET_NULL: o pedido de exclusão no Google precisa sobreviver à consulta.
     consulta = models.ForeignKey(
-        Consulta, on_delete=models.CASCADE, related_name='outbox'
+        Consulta, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='outbox',
     )
     payload = models.JSONField(default=dict)
     # Versão da consulta que gerou o evento; o worker aplica em ordem crescente.
