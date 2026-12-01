@@ -59,6 +59,9 @@ from .services import ConsultaDesatualizada, cancelar_consulta, remarcar_consult
 from agenda.models import Paciente
 from agenda.views import cadastroPaciente
 from django.db.models import ProtectedError
+import re
+from django.core import mail
+from .models import CadastroPendente
 from .models import Atividade, ObservacaoConsulta
 from .services import PacienteComRegistrosClinicos, excluir_paciente, inativar_paciente
 
@@ -1080,8 +1083,17 @@ class CadastroProfissionalTests(TestCase):
             'senha': SENHA_TESTE, 'confirmarSenha': SENHA_TESTE, **extras,
         }
 
+    def concluir(self, response):
+        """Informa o código recebido por e-mail e conclui o cadastro."""
+        self.assertRedirects(response, reverse('confirmarCadastro'))
+        return self.client.post(
+            reverse('confirmarCadastro'), {'codigo': codigo_enviado()},
+        )
+
     def test_cadastro_valido_cria_usuario_e_normaliza_crp(self):
-        response = self.client.post(reverse('cadastroProfissional'), self.dados())
+        response = self.concluir(
+            self.client.post(reverse('cadastroProfissional'), self.dados())
+        )
         self.assertRedirects(response, reverse('login'))
         profissional = Profissional.objects.get()
         self.assertEqual(profissional.crp, '0212345')
@@ -1092,7 +1104,7 @@ class CadastroProfissionalTests(TestCase):
             reverse('cadastroProfissional'),
             self.dados(crp='0A2 / 1B2345'),
         )
-        self.assertRedirects(response, reverse('login'))
+        self.assertRedirects(self.concluir(response), reverse('login'))
         self.assertEqual(Profissional.objects.get().crp, '0212345')
 
     def test_crp_aceita_limites_de_registro_e_qualquer_regiao_com_dois_digitos(self):
@@ -1147,14 +1159,214 @@ class CadastroProfissionalTests(TestCase):
         self.assertIn('email', form.errors)
         self.assertIn('crp', form.errors)
 
-    def test_corrida_pelo_crp_indica_o_campo_sem_usuario_orfao(self):
-        form = ProfissionalFormCadastro(self.dados())
-        self.assertTrue(form.is_valid())
+    def test_crp_ocupado_antes_da_confirmacao_nao_deixa_usuario_orfao(self):
+        response = self.client.post(reverse('cadastroProfissional'), self.dados())
         criar_profissional('outra', '0212345')
-        with self.assertRaises(ValidationError) as contexto:
-            form.save()
-        self.assertEqual(list(contexto.exception.message_dict), ['crp'])
+
+        response = self.concluir(response)
+
+        self.assertRedirects(response, reverse('cadastroProfissional'))
         self.assertFalse(get_user_model().objects.filter(username='carla@example.com').exists())
+
+
+def codigo_enviado():
+    """Código de seis dígitos do último e-mail na caixa de saída dos testes."""
+    return re.search(r'\b[0-9]{6}\b', mail.outbox[-1].body).group()
+
+
+class ConfirmacaoDeEmailTests(TestCase):
+    def dados(self, **extras):
+        return {
+            'nome': 'Carla Souza', 'email': 'carla@example.com',
+            'telefone': '87999999999', 'crp': '02/12345',
+            'senha': SENHA_TESTE, 'confirmarSenha': SENHA_TESTE, **extras,
+        }
+
+    def cadastrar(self, client=None, **extras):
+        return (client or self.client).post(
+            reverse('cadastroProfissional'), self.dados(**extras),
+        )
+
+    def confirmar(self, codigo, client=None):
+        return (client or self.client).post(
+            reverse('confirmarCadastro'), {'codigo': codigo},
+        )
+
+    def reenviar(self):
+        return self.client.post(reverse('reenviarCodigo'), follow=True)
+
+    def envelhecer(self, **campos):
+        """Recua os horários dos cadastros pendentes."""
+        for cadastro in CadastroPendente.objects.all():
+            CadastroPendente.objects.filter(pk=cadastro.pk).update(**{
+                campo: getattr(cadastro, campo) - intervalo
+                for campo, intervalo in campos.items()
+            })
+
+    def codigo_errado(self):
+        return '000000' if codigo_enviado() != '000000' else '111111'
+
+    def assert_sem_conta(self):
+        self.assertFalse(Profissional.objects.exists())
+        self.assertFalse(get_user_model().objects.exists())
+
+    def test_enviar_o_formulario_manda_o_codigo_sem_criar_a_conta(self):
+        response = self.cadastrar()
+
+        self.assertRedirects(response, reverse('confirmarCadastro'))
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, ['carla@example.com'])
+        self.assert_sem_conta()
+        pendente = CadastroPendente.objects.get()
+        self.assertNotIn(SENHA_TESTE, pendente.senha_hash)
+        self.assertNotEqual(pendente.codigo_hash, codigo_enviado())
+        self.assertNotIn(SENHA_TESTE, mail.outbox[0].body)
+
+    def test_tela_de_confirmacao_mostra_o_email_e_o_campo(self):
+        self.cadastrar()
+
+        response = self.client.get(reverse('confirmarCadastro'))
+
+        self.assertContains(response, 'carla@example.com')
+        self.assertContains(response, 'name="codigo"')
+
+    def test_codigo_correto_cria_a_conta_e_permite_o_login(self):
+        self.cadastrar()
+
+        response = self.confirmar(codigo_enviado())
+
+        self.assertRedirects(response, reverse('login'))
+        self.assertEqual(Profissional.objects.get().telefone, '87999999999')
+        self.assertFalse(CadastroPendente.objects.exists())
+        self.assertTrue(self.client.login(
+            username='carla@example.com', password=SENHA_TESTE,
+        ))
+
+    def test_codigo_errado_ou_mal_formado_nao_cria_a_conta(self):
+        self.cadastrar()
+
+        self.assertContains(self.confirmar(self.codigo_errado()), 'Código incorreto.')
+        self.assertContains(self.confirmar('12ab'), 'Digite os 6 dígitos do código.')
+
+        self.assert_sem_conta()
+        self.assertEqual(CadastroPendente.objects.get().tentativas, 1)
+
+    def test_depois_de_cinco_erros_o_codigo_certo_e_recusado(self):
+        self.cadastrar()
+        for _ in range(5):
+            self.confirmar(self.codigo_errado())
+
+        response = self.confirmar(codigo_enviado())
+
+        self.assertContains(response, 'limite de tentativas')
+        self.assert_sem_conta()
+
+    def test_codigo_expirado_e_recusado(self):
+        self.cadastrar()
+        self.envelhecer(codigo_expira_em=timedelta(minutes=11))
+
+        response = self.confirmar(codigo_enviado())
+
+        self.assertContains(response, 'O código expirou')
+        self.assert_sem_conta()
+
+    def test_cadastro_expirado_volta_ao_formulario(self):
+        self.cadastrar()
+        self.envelhecer(criado_em=timedelta(hours=2))
+
+        response = self.confirmar(codigo_enviado())
+
+        self.assertRedirects(response, reverse('cadastroProfissional'))
+        self.assert_sem_conta()
+
+    def test_confirmacao_sem_cadastro_pendente_volta_ao_formulario(self):
+        response = self.client.get(reverse('confirmarCadastro'))
+
+        self.assertRedirects(response, reverse('cadastroProfissional'))
+
+    def test_outro_navegador_nao_confirma_nem_altera_o_cadastro(self):
+        self.cadastrar()
+        codigo = codigo_enviado()
+        intruso = Client()
+
+        response = self.confirmar(codigo, client=intruso)
+        self.assertRedirects(response, reverse('cadastroProfissional'))
+
+        # O intruso repete o e-mail com outra senha: gera um registro à parte.
+        self.envelhecer(enviado_em=timedelta(minutes=2))
+        outra = 'Outra#Senha9!xyz'
+        self.cadastrar(client=intruso, senha=outra, confirmarSenha=outra)
+        codigo_do_intruso = codigo_enviado()
+        if codigo_do_intruso != codigo:
+            self.assertContains(
+                self.confirmar(codigo_do_intruso), 'Código incorreto.',
+            )
+
+        self.assertRedirects(self.confirmar(codigo), reverse('login'))
+        self.assertTrue(get_user_model().objects.get().check_password(SENHA_TESTE))
+        self.assertFalse(CadastroPendente.objects.exists())
+
+    def test_reenvio_troca_o_codigo_e_zera_as_tentativas(self):
+        self.cadastrar()
+        antigo = codigo_enviado()
+        self.confirmar(self.codigo_errado())
+        self.envelhecer(enviado_em=timedelta(minutes=2))
+
+        with patch('agenda.cadastro._gerar_codigo', return_value='123456'
+                   if antigo != '123456' else '654321'):
+            response = self.reenviar()
+
+        self.assertContains(response, 'Enviamos um novo código.')
+        self.assertEqual(len(mail.outbox), 2)
+        self.assertEqual(CadastroPendente.objects.get().tentativas, 0)
+        self.assertContains(self.confirmar(antigo), 'Código incorreto.')
+        self.assertRedirects(self.confirmar(codigo_enviado()), reverse('login'))
+
+    def test_reenvio_antes_de_um_minuto_e_recusado(self):
+        self.cadastrar()
+
+        response = self.reenviar()
+
+        self.assertContains(response, 'Aguarde um minuto')
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_limite_de_cinco_envios_por_email(self):
+        self.cadastrar()
+        for _ in range(4):
+            self.envelhecer(enviado_em=timedelta(minutes=2))
+            self.reenviar()
+        self.envelhecer(enviado_em=timedelta(minutes=2))
+
+        self.assertContains(self.reenviar(), 'Muitos códigos')
+        response = self.cadastrar(client=Client())
+        self.assertContains(response, 'Muitos códigos', status_code=429)
+        self.assertEqual(len(mail.outbox), 5)
+
+    def test_falha_no_envio_nao_deixa_cadastro_pendente(self):
+        with patch('agenda.cadastro.send_mail', side_effect=OSError):
+            with self.assertLogs('agenda.cadastro', 'ERROR') as logs:
+                response = self.cadastrar()
+
+        self.assertContains(response, 'Não foi possível enviar', status_code=503)
+        self.assertFalse(CadastroPendente.objects.exists())
+        self.assertNotIn('carla@example.com', ''.join(logs.output))
+
+    def test_falha_no_reenvio_mantem_o_codigo_anterior(self):
+        self.cadastrar()
+        codigo = codigo_enviado()
+        self.envelhecer(enviado_em=timedelta(minutes=2))
+
+        with patch('agenda.cadastro.send_mail', side_effect=OSError):
+            with self.assertLogs('agenda.cadastro', 'ERROR'):
+                response = self.reenviar()
+
+        self.assertContains(response, 'Não foi possível enviar')
+        self.assertRedirects(self.confirmar(codigo), reverse('login'))
+
+    def test_reenvio_exige_post(self):
+        self.assertEqual(
+            self.client.get(reverse('reenviarCodigo')).status_code, 405,
+        )
 
 
 class NormalizarCrpsMigrationTests(TestCase):

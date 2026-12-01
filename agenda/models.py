@@ -1,3 +1,5 @@
+from uuid import uuid4
+
 from django.db import models
 from django.core.exceptions import ValidationError
 from django.core.validators import RegexValidator
@@ -29,6 +31,24 @@ class Profissional(models.Model):
 
     def __str__(self):
         return self.nome
+
+
+class CadastroPendente(models.Model):
+    """Cadastro à espera da confirmação do e-mail; ainda não existe conta."""
+
+    id = models.UUIDField(primary_key=True, default=uuid4, editable=False)
+    nome = models.CharField(max_length=150)
+    email = models.EmailField(db_index=True)
+    telefone = models.CharField(max_length=20)
+    crp = models.CharField(max_length=20)
+    # Senha e código são guardados apenas como hash.
+    senha_hash = models.CharField(max_length=128)
+    codigo_hash = models.CharField(max_length=64)
+    codigo_expira_em = models.DateTimeField()
+    tentativas = models.PositiveSmallIntegerField(default=0)
+    envios = models.PositiveSmallIntegerField(default=1)
+    enviado_em = models.DateTimeField()
+    criado_em = models.DateTimeField(default=timezone.now)
 
 
 class Paciente(models.Model):
