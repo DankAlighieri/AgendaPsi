@@ -10,7 +10,11 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/6.1/ref/settings/
 """
 
+import os
 from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlparse
+
+from django.core.exceptions import ImproperlyConfigured
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -73,12 +77,43 @@ WSGI_APPLICATION = 'main.wsgi.application'
 # Database
 # https://docs.djangoproject.com/en/6.1/ref/settings/#databases
 
-DATABASES = {
-    'default': {
-        'ENGINE': 'django.db.backends.sqlite3',
-        'NAME': BASE_DIR / 'db.sqlite3',
+def _banco_de_dados():
+    """PostgreSQL via DATABASE_URL; sem ela, SQLite local (sem bloqueios de linha).
+
+    Formato: postgresql://usuario:senha@host:5432/banco?sslmode=require
+    """
+    url = os.environ.get('DATABASE_URL')
+    if not url:
+        return {
+            'ENGINE': 'django.db.backends.sqlite3',
+            'NAME': BASE_DIR / 'db.sqlite3',
+        }
+
+    partes = urlparse(url)
+    if partes.scheme not in ('postgres', 'postgresql'):
+        raise ImproperlyConfigured(
+            'DATABASE_URL deve começar com postgresql:// (recebido: '
+            f'{partes.scheme or "vazio"}://).'
+        )
+    opcoes = {
+        chave: valores[0]
+        for chave, valores in parse_qs(partes.query).items()
+        if chave in ('sslmode', 'connect_timeout')
     }
-}
+    return {
+        'ENGINE': 'django.db.backends.postgresql',
+        'NAME': unquote(partes.path.lstrip('/')),
+        'USER': unquote(partes.username or ''),
+        'PASSWORD': unquote(partes.password or ''),
+        'HOST': partes.hostname or '',
+        'PORT': partes.port or '',
+        'CONN_MAX_AGE': 60,
+        'CONN_HEALTH_CHECKS': True,
+        'OPTIONS': opcoes,
+    }
+
+
+DATABASES = {'default': _banco_de_dados()}
 
 
 # Password validation
@@ -121,11 +156,39 @@ STATIC_URL = 'static/'
 # Email
 # https://docs.djangoproject.com/en/6.1/topics/email/#topic-email-configuration
 
-MAILERS = {
-    'default': {
-        'BACKEND': 'django.core.mail.backends.console.EmailBackend',
-    },
-}
+#
+# Sem SMTP_HOST, as mensagens aparecem no terminal (desenvolvimento).
+# As credenciais vêm do ambiente e nunca são versionadas.
+
+SMTP_HOST = os.environ.get('SMTP_HOST')
+
+if SMTP_HOST:
+    _porta = int(os.environ.get('SMTP_PORT', '587'))
+    MAILERS = {
+        'default': {
+            'BACKEND': 'django.core.mail.backends.smtp.EmailBackend',
+            'OPTIONS': {
+                'host': SMTP_HOST,
+                'port': _porta,
+                'username': os.environ.get('SMTP_USER'),
+                'password': os.environ.get('SMTP_PASSWORD'),
+                # 465 usa SSL direto; as demais portas usam STARTTLS.
+                'use_ssl': _porta == 465,
+                'use_tls': _porta != 465,
+                'timeout': 10,
+            },
+        },
+    }
+else:
+    MAILERS = {
+        'default': {
+            'BACKEND': 'django.core.mail.backends.console.EmailBackend',
+        },
+    }
+
+DEFAULT_FROM_EMAIL = os.environ.get(
+    'DEFAULT_FROM_EMAIL', 'AgendaPsi <nao-responda@agendapsi.local>'
+)
 
 
 # Sessão
