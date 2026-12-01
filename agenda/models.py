@@ -133,6 +133,9 @@ class Consulta(models.Model):
         default=SyncStatusGoogleCalendar.PENDENTE
     )
 
+    # Aumenta a cada remarcação: controle otimista e ordem dos eventos da outbox.
+    versao = models.PositiveIntegerField(default=0)
+
     class Meta:
         constraints = [
             models.UniqueConstraint(
@@ -278,6 +281,7 @@ class LoteAgenda(models.Model):
 class OutboxEvent(models.Model):
     class Tipo(models.TextChoices):
         CREATE_EVENT = 'CREATE_EVENT', 'Criar evento no Google Calendar'
+        UPDATE_EVENT = 'UPDATE_EVENT', 'Atualizar evento no Google Calendar'
 
     class Status(models.TextChoices):
         PENDENTE = 'PENDENTE', 'Pendente'
@@ -289,6 +293,8 @@ class OutboxEvent(models.Model):
         Consulta, on_delete=models.CASCADE, related_name='outbox'
     )
     payload = models.JSONField(default=dict)
+    # Versão da consulta que gerou o evento; o worker aplica em ordem crescente.
+    versao = models.PositiveIntegerField(default=0)
     status = models.CharField(
         max_length=10, choices=Status.choices, default=Status.PENDENTE
     )
@@ -304,6 +310,11 @@ class OutboxEvent(models.Model):
                 fields=['consulta'],
                 condition=models.Q(tipo='CREATE_EVENT'),
                 name='outbox_create_event_unico_por_consulta',
+            ),
+            models.UniqueConstraint(
+                fields=['consulta', 'versao'],
+                condition=models.Q(tipo='UPDATE_EVENT'),
+                name='outbox_update_event_unico_por_versao',
             ),
         ]
         indexes = [

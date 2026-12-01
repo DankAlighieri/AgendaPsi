@@ -1,9 +1,9 @@
 from datetime import timedelta
 from uuid import uuid4
 from django.http import HttpResponseBadRequest
-from .forms import ConsultaForm, HorarioIndividualForm, HorariosLoteForm, LoginForm, ProfissionalFormCadastro, PacienteFormCadastro, ProfissionalFormUpdate,TratamentoFormCadastro,PacienteFormUpdate, GestaoObjetivosForm, StatusObjetivoForm
+from .forms import ConsultaForm, HorarioIndividualForm, HorariosLoteForm, LoginForm, ProfissionalFormCadastro, PacienteFormCadastro, ProfissionalFormUpdate,TratamentoFormCadastro,PacienteFormUpdate, GestaoObjetivosForm, StatusObjetivoForm, RemarcacaoForm
 from .models import Consulta, Tratamento, Paciente
-from .services import agendar_consulta, criar_horario_individual, criar_horarios_lote, horarios_futuros, intervalo_semana, agrupar_por_dia, ChaveIdempotenciaReutilizada, ConflitoAgendamento, agendar_consulta, agendamento_ja_processado
+from .services import agendar_consulta, criar_horario_individual, criar_horarios_lote, horarios_futuros, intervalo_semana, agrupar_por_dia, ChaveIdempotenciaReutilizada, ConflitoAgendamento, agendar_consulta, agendamento_ja_processado, remarcar_consulta, ConsultaDesatualizada
 from .decorators import profissional_required
 from django.core.exceptions import ValidationError
 from django.db.models import F
@@ -14,6 +14,7 @@ from django.utils.http import url_has_allowed_host_and_scheme
 from django.urls import reverse
 from django.views.decorators.http import require_POST
 from django.core.paginator import Paginator
+from django.utils import timezone
 from django.db.models import Exists, OuterRef
 
 def _renderizar_agenda(req):
@@ -349,6 +350,83 @@ def cadastro_consulta(req):
     return render(req, 'consulta.html', {
         'profissional': profissional, 'form': form, 'chave_idempotencia': chave,
     }, status=status)
+
+@profissional_required
+def remarcacao_consulta(req, consulta_id):
+    profissional = req.profissional
+    consulta = get_object_or_404(
+        Consulta.objects.select_related('paciente').filter(
+            paciente__profissional=profissional
+        ),
+        pk=consulta_id,
+    )
+    if consulta.status != Consulta.Status.AGENDADA:
+        messages.info(req, 'Só consultas agendadas podem ser remarcadas.')
+        return redirect('agendaProfissional')
+
+    if (
+        req.method == 'POST'
+        and consulta.agenda_id
+        and req.POST.get('agenda') == str(consulta.agenda_id)
+    ):
+        messages.info(req, 'A consulta já está neste horário.')
+        return redirect('agendaProfissional')
+
+    form = RemarcacaoForm(
+        req.POST if req.method == 'POST' else None,
+        initial={'versao': consulta.versao},
+        profissional=profissional,
+    )
+    status = 200
+
+    if req.method == 'POST' and form.is_valid():
+        try:
+            remarcada = remarcar_consulta(
+                profissional=profissional,
+                consulta_id=consulta.pk,
+                horario=form.cleaned_data['agenda'],
+                versao=form.cleaned_data['versao'],
+            )
+        except ConsultaDesatualizada as exc:
+            # Recarrega a tela para o formulário receber a versão atual.
+            messages.error(req, exc.messages[0])
+            return redirect('remarcacaoConsulta', consulta_id=consulta.pk)
+        except ConflitoAgendamento as exc:
+            form.add_error(None, exc)
+            status = 409
+        except ValidationError as exc:
+            form.add_error(None, exc)
+        else:
+            messages.success(req, 'Consulta remarcada com sucesso!')
+            dia = timezone.localdate(remarcada.data_hora)
+            return redirect(
+                f'{reverse("agendaProfissional")}?semana={dia.isoformat()}'
+            )
+
+    return render(req, 'remarcacao.html', {
+        'consulta': consulta, 'form': form,
+    }, status=status)
+
+@profissional_required
+@require_POST
+def cancelamento_consulta(req, consulta_id):
+    consulta = get_object_or_404(
+        Consulta,
+        pk=consulta_id,
+        paciente__profissional=req.profissional,
+    )
+    if consulta.status == Consulta.Status.CANCELADA:
+        messages.info(req, "A consulta já está cancelada.")
+        return redirect("agendaProfissional")
+
+    if consulta.status != Consulta.Status.AGENDADA:
+        messages.info(req, "A consulta não está agendada para ser cancelada.")
+        return redirect("agendaProfissional")
+
+    consulta.status = Consulta.Status.CANCELADA
+    consulta.save(update_fields=["status"])
+    messages.success(req, "Consulta cancelada.")
+    return redirect("agendaProfissional")
 
 @profissional_required
 def gerenciar_horarios(req):
