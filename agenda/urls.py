@@ -4,6 +4,11 @@ from . import views
 urlpatterns = [
     path('agenda/', views.agenda_profissional, name='agendaProfissional'),
     path('consultas/nova/', views.cadastro_consulta, name='cadastroConsulta'),
+    path(
+        'consultas/<int:consulta_id>/cancelar/',
+        views.cancelamento_consulta,
+        name='cancelamentoConsulta',
+    ),
     path('agenda/horarios/', views.gerenciar_horarios,name='gerenciarHorarios'),
     path('cadastroPaciente', views.cadastroPaciente, name='cadastroPaciente'),
     path('tratamentos/novo/', views.cadastroTratamento, name='cadastroTratamento'),
