@@ -50,8 +50,8 @@ class ProfissionalAdmin(admin.ModelAdmin):
 
 @admin.register(Paciente)
 class PacienteAdmin(admin.ModelAdmin):
-    list_display = ('nome', 'profissional', 'telefone', 'email')
-    list_filter = ('profissional',)
+    list_display = ('nome', 'profissional', 'telefone', 'email', 'status')
+    list_filter = ('profissional', 'status')
     search_fields = ('nome', 'email')
     inlines = [ConsultaInline, TratamentoInline]
 

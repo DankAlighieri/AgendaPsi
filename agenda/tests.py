@@ -58,6 +58,9 @@ from .services import agendar_consulta, horarios_futuros, horarios_padrao
 from .services import ConsultaDesatualizada, cancelar_consulta, remarcar_consulta
 from agenda.models import Paciente
 from agenda.views import cadastroPaciente
+from django.db.models import ProtectedError
+from .models import Atividade, ObservacaoConsulta
+from .services import PacienteComRegistrosClinicos, excluir_paciente, inativar_paciente
 
 
 SENHA_TESTE = 'Zx9!kLmQ2#vT'
@@ -2521,3 +2524,335 @@ class CancelamentoOutboxTests(TestCase):
         self.assertContains(self.client.get(agenda), f'action="{self.url}"')
         self.cancelar()
         self.assertNotContains(self.client.get(agenda), self.url)
+
+
+class ExclusaoPacienteTests(TestCase):
+    def setUp(self):
+        self.ana = criar_profissional('ana', '0211111')
+        self.bruno = criar_profissional('bruno', '0222222')
+        self.paciente = Paciente.objects.create(
+            profissional=self.ana, nome='Carla', telefone='87999990001',
+        )
+        self.alheio = Paciente.objects.create(
+            profissional=self.bruno, nome='Davi', telefone='87999990002',
+        )
+        self.client.force_login(self.ana.user)
+
+    def agendar(self):
+        horario = horarios_padrao(self.ana).order_by('data_hora').first()
+        return agendar_consulta(
+            profissional=self.ana, paciente=self.paciente, horario=horario,
+        )
+
+    def tratamento(self):
+        return Tratamento.objects.create(
+            paciente=self.paciente, data_inicio=timezone.localdate(),
+            frequencia=Tratamento.Frequencia.SEMANAL,
+        )
+
+    def excluir(self):
+        return self.client.post(
+            reverse('exclusaoPaciente', args=[self.paciente.pk])
+        )
+
+    def existe(self):
+        return Paciente.objects.filter(pk=self.paciente.pk).exists()
+
+    def exclusoes(self):
+        return OutboxEvent.objects.filter(tipo=OutboxEvent.Tipo.DELETE_EVENT)
+
+    def marcar_enviada(self, consulta):
+        consulta.outbox.update(
+            status=OutboxEvent.Status.PROCESSADO, tentativas=1,
+        )
+
+    def test_get_so_confirma_e_nao_apaga(self):
+        response = self.client.get(
+            reverse('exclusaoPaciente', args=[self.paciente.pk])
+        )
+
+        self.assertContains(response, 'Confirmar exclusão')
+        self.assertContains(response, 'Inativar paciente')
+        self.assertTrue(self.existe())
+
+    def test_sem_registros_clinicos_apaga_paciente_e_consultas(self):
+        consulta = self.agendar()
+
+        response = self.excluir()
+
+        self.assertRedirects(response, reverse('listarPacientes'))
+        self.assertFalse(self.existe())
+        self.assertFalse(Consulta.objects.filter(pk=consulta.pk).exists())
+
+    def test_consulta_enviada_ao_google_deixa_pedido_de_exclusao(self):
+        consulta = self.agendar()
+        self.marcar_enviada(consulta)
+
+        self.excluir()
+
+        evento = self.exclusoes().get()
+        self.assertIsNone(evento.consulta_id)
+        self.assertEqual(evento.status, OutboxEvent.Status.PENDENTE)
+        self.assertEqual(evento.payload, {
+            'google_event_id': consulta.google_event_id,
+            'profissional_id': self.ana.pk,
+        })
+
+    def test_consulta_nunca_enviada_anula_a_criacao(self):
+        self.agendar()
+
+        self.excluir()
+
+        self.assertFalse(self.exclusoes().exists())
+        self.assertEqual(
+            OutboxEvent.objects.get().status, OutboxEvent.Status.ANULADO,
+        )
+
+    def test_consulta_cancelada_antes_do_envio_nao_pede_exclusao(self):
+        consulta = self.agendar()
+        cancelar_consulta(profissional=self.ana, consulta_id=consulta.pk)
+
+        self.excluir()
+
+        self.assertFalse(self.exclusoes().exists())
+
+    def test_exclusao_pendente_do_cancelamento_e_mantida(self):
+        consulta = self.agendar()
+        self.marcar_enviada(consulta)
+        cancelar_consulta(profissional=self.ana, consulta_id=consulta.pk)
+
+        self.excluir()
+
+        evento = self.exclusoes().get()
+        self.assertEqual(evento.status, OutboxEvent.Status.PENDENTE)
+        self.assertEqual(evento.payload['profissional_id'], self.ana.pk)
+
+    def test_exclusao_ja_processada_nao_e_repetida(self):
+        consulta = self.agendar()
+        self.marcar_enviada(consulta)
+        cancelar_consulta(profissional=self.ana, consulta_id=consulta.pk)
+        self.marcar_enviada(consulta)
+
+        self.excluir()
+
+        self.assertEqual(self.exclusoes().count(), 1)
+
+    def test_exclusao_que_falhou_e_pedida_de_novo(self):
+        consulta = self.agendar()
+        self.marcar_enviada(consulta)
+        cancelar_consulta(profissional=self.ana, consulta_id=consulta.pk)
+        self.exclusoes().update(status=OutboxEvent.Status.FALHA, tentativas=5)
+
+        self.excluir()
+
+        pendentes = self.exclusoes().filter(status=OutboxEvent.Status.PENDENTE)
+        self.assertEqual(pendentes.count(), 1)
+
+    def assert_bloqueada(self, motivo):
+        eventos = list(OutboxEvent.objects.values_list('pk', 'status'))
+
+        response = self.excluir()
+
+        self.assertContains(response, motivo, status_code=409)
+        self.assertNotContains(response, 'Confirmar exclusão', status_code=409)
+        self.assertContains(response, 'Inativar paciente', status_code=409)
+        self.assertTrue(self.existe())
+        self.assertEqual(
+            list(OutboxEvent.objects.values_list('pk', 'status')), eventos,
+        )
+
+    def test_tratamento_e_objetivo_bloqueiam(self):
+        consulta = self.agendar()
+        ObjetivoTerapeutico.objects.create(
+            tratamento=self.tratamento(), descricao='Dormir melhor',
+        )
+
+        self.assert_bloqueada('1 tratamento')
+        self.assertTrue(Consulta.objects.filter(pk=consulta.pk).exists())
+
+    def test_observacao_bloqueia(self):
+        ObservacaoConsulta.objects.create(
+            consulta=self.agendar(), observacao='Relato',
+        )
+
+        self.assert_bloqueada('1 observação de consulta')
+
+    def test_atividade_bloqueia(self):
+        Atividade.objects.create(consulta=self.agendar(), atividade='Exercício')
+
+        self.assert_bloqueada('1 atividade de consulta')
+
+    def test_atividade_nao_e_apagada_em_cascata(self):
+        consulta = self.agendar()
+        Atividade.objects.create(consulta=consulta, atividade='Exercício')
+
+        with self.assertRaises(ProtectedError):
+            consulta.delete()
+
+    def test_registro_criado_durante_a_exclusao_desfaz_tudo(self):
+        consulta = self.agendar()
+        self.marcar_enviada(consulta)
+        self.tratamento()
+        # Simula a verificação feita antes de o tratamento existir.
+        with patch(
+            'agenda.services.registros_clinicos',
+            side_effect=[[], ['1 tratamento']],
+        ):
+            with self.assertRaises(PacienteComRegistrosClinicos):
+                excluir_paciente(
+                    profissional=self.ana, paciente_id=self.paciente.pk,
+                )
+
+        self.assertTrue(self.existe())
+        self.assertFalse(self.exclusoes().exists())
+
+    def test_paciente_alheio_ou_inexistente_responde_404(self):
+        for paciente_id in (self.alheio.pk, 999999):
+            excluir = reverse('exclusaoPaciente', args=[paciente_id])
+            inativar = reverse('inativacaoPaciente', args=[paciente_id])
+            self.assertEqual(self.client.get(excluir).status_code, 404)
+            self.assertEqual(self.client.post(excluir).status_code, 404)
+            self.assertEqual(self.client.post(inativar).status_code, 404)
+
+        self.alheio.refresh_from_db()
+        self.assertEqual(self.alheio.status, Paciente.Status.ATIVO)
+
+    def test_servico_recusa_paciente_alheio(self):
+        for servico in (excluir_paciente, inativar_paciente):
+            with self.assertRaises(ValidationError):
+                servico(profissional=self.ana, paciente_id=self.alheio.pk)
+
+        self.alheio.refresh_from_db()
+        self.assertEqual(self.alheio.status, Paciente.Status.ATIVO)
+
+    def test_sem_login_nao_exclui(self):
+        self.client.logout()
+
+        response = self.excluir()
+
+        self.assertIn(reverse('login'), response.url)
+        self.assertTrue(self.existe())
+
+    def inativar(self):
+        return inativar_paciente(
+            profissional=self.ana, paciente_id=self.paciente.pk,
+        )
+
+    def consulta_passada(self, status=Consulta.Status.AGENDADA):
+        return Consulta.objects.create(
+            paciente=self.paciente, status=status,
+            data_hora=timezone.now() - timedelta(days=7),
+        )
+
+    def test_inativacao_preserva_historico_e_pode_ser_repetida(self):
+        consulta = self.agendar()
+        self.tratamento()
+        url = reverse('inativacaoPaciente', args=[self.paciente.pk])
+
+        for _ in range(2):
+            self.assertRedirects(
+                self.client.post(url), reverse('listarPacientes'),
+            )
+
+        self.paciente.refresh_from_db()
+        self.assertEqual(self.paciente.status, Paciente.Status.INATIVO)
+        self.assertTrue(Consulta.objects.filter(pk=consulta.pk).exists())
+        self.assertTrue(self.paciente.tratamentos.exists())
+
+    def test_tela_avisa_quantas_consultas_serao_canceladas(self):
+        self.agendar()
+
+        response = self.client.get(
+            reverse('exclusaoPaciente', args=[self.paciente.pk])
+        )
+
+        self.assertContains(response, 'Consultas futuras que serão canceladas: 1.')
+
+    def test_inativacao_cancela_consulta_futura_e_libera_o_horario(self):
+        consulta = self.agendar()
+        self.marcar_enviada(consulta)
+
+        response = self.client.post(
+            reverse('inativacaoPaciente', args=[self.paciente.pk]), follow=True,
+        )
+
+        self.assertContains(response, 'Consultas futuras canceladas: 1.')
+        consulta.refresh_from_db()
+        self.assertEqual(consulta.status, Consulta.Status.CANCELADA)
+        self.assertFalse(consulta.agenda.ocupado)
+        self.assertEqual(
+            self.exclusoes().get().status, OutboxEvent.Status.PENDENTE,
+        )
+
+    def test_inativacao_mantem_passadas_e_consultas_de_outros(self):
+        agendada = self.consulta_passada()
+        realizada = self.consulta_passada(Consulta.Status.REALIZADA)
+        outro = Paciente.objects.create(
+            profissional=self.ana, nome='Elisa', telefone='87999990003',
+        )
+        horario = horarios_padrao(self.ana).order_by('data_hora').last()
+        de_outro = agendar_consulta(
+            profissional=self.ana, paciente=outro, horario=horario,
+        )
+
+        self.assertEqual(self.inativar(), 0)
+
+        for consulta, status in (
+            (agendada, Consulta.Status.AGENDADA),
+            (realizada, Consulta.Status.REALIZADA),
+            (de_outro, Consulta.Status.AGENDADA),
+        ):
+            consulta.refresh_from_db()
+            self.assertEqual(consulta.status, status)
+
+    def test_falha_no_cancelamento_desfaz_a_inativacao(self):
+        consulta = self.agendar()
+
+        with patch(
+            'agenda.services.cancelar_consulta',
+            side_effect=ValidationError('falhou'),
+        ):
+            with self.assertRaises(ValidationError):
+                self.inativar()
+
+        self.paciente.refresh_from_db()
+        consulta.refresh_from_db()
+        self.assertEqual(self.paciente.status, Paciente.Status.ATIVO)
+        self.assertEqual(consulta.status, Consulta.Status.AGENDADA)
+
+    def test_consulta_de_inativo_nao_e_remarcada(self):
+        consulta = self.consulta_passada()
+        destino = horarios_padrao(self.ana).order_by('data_hora').first()
+        self.inativar()
+
+        with self.assertRaises(ValidationError):
+            remarcar_consulta(
+                profissional=self.ana, consulta_id=consulta.pk,
+                horario=destino, versao=consulta.versao,
+            )
+
+        consulta.refresh_from_db()
+        self.assertLess(consulta.data_hora, timezone.now())
+
+    def test_inativacao_exige_post(self):
+        response = self.client.get(
+            reverse('inativacaoPaciente', args=[self.paciente.pk])
+        )
+
+        self.assertEqual(response.status_code, 405)
+
+    def test_inativo_nao_recebe_consulta_nem_tratamento(self):
+        horario = horarios_padrao(self.ana).order_by('data_hora').first()
+        inativar_paciente(profissional=self.ana, paciente_id=self.paciente.pk)
+
+        for form in (
+            ConsultaForm(profissional=self.ana),
+            TratamentoFormCadastro(profissional=self.ana),
+        ):
+            self.assertNotIn(self.paciente, form.fields['paciente'].queryset)
+        # Instância carregada antes da inativação: o serviço relê o status.
+        with self.assertRaises(ValidationError):
+            agendar_consulta(
+                profissional=self.ana, paciente=self.paciente, horario=horario,
+            )
+        self.assertFalse(Consulta.objects.exists())

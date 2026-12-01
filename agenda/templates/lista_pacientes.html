@@ -62,6 +62,7 @@
                     <th>Nome</th>
                     <th>Telefone</th>
                     <th>E-mail</th>
+                    <th>Cadastro</th>
                     <th>Tratamento</th>
                     <th>Ações</th>
                 </tr>
@@ -78,6 +79,8 @@
                             {{ paciente.email|default:"Não informado" }}
                         </td>
 
+                        <td>{{ paciente.get_status_display }}</td>
+
                         <td>
                             {% if paciente.tem_tratamento_ativo %}
                                 Ativo
@@ -89,6 +92,9 @@
                         <td>
                             <a href="{% url 'pacienteUpdate' paciente.pk %}">
                                 Editar
+                            </a>
+                            <a href="{% url 'exclusaoPaciente' paciente.pk %}">
+                                Excluir
                             </a>
                         </td>
                     </tr>
