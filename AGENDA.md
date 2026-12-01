@@ -112,6 +112,23 @@ pelo Admin libera o horário, desde que não exista outra consulta ativa nele.
 
 Os horários usam `America/Sao_Paulo`.
 
+## Remarcação
+
+Na tabela **Consultas** da agenda, **Remarcar** abre
+`/consultas/<id>/remarcar/`. A regra fica em
+`agenda.services.remarcar_consulta`:
+
+- só consultas agendadas podem ser remarcadas, para um horário futuro e livre do
+  mesmo profissional;
+- a consulta é a mesma (mesmo `google_event_id`); mudam o horário e a data, e o
+  horário antigo fica livre;
+- `Consulta.versao` aumenta a cada troca; um formulário aberto com a versão
+  antiga é recusado;
+- os dois horários são bloqueados em ordem de id, na mesma transação;
+- um evento `UPDATE_EVENT` é gravado na outbox com a nova versão. Quem processar
+  a fila deve aplicar os eventos de cada consulta em ordem de versão e criar o
+  evento no Google se ele ainda não existir.
+
 ## Dados de teste
 
 ```powershell

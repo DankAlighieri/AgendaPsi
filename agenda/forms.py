@@ -430,6 +430,23 @@ class ConsultaForm(forms.Form):
         )
 
 
+class RemarcacaoForm(forms.Form):
+    agenda = forms.ModelChoiceField(
+        label='Novo horário', queryset=Agenda.objects.none(),
+        empty_label='Selecione o horário',
+    )
+    versao = forms.IntegerField(min_value=0, widget=forms.HiddenInput)
+
+    def __init__(self, *args, profissional, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields['agenda'].queryset = horarios_futuros(profissional).filter(
+            reservado=False
+        ).select_related('profissional')
+        self.fields['agenda'].error_messages['invalid_choice'] = (
+            'Este horário não está disponível. Escolha outro horário da lista.'
+        )
+
+
 class HorarioIndividualForm(forms.Form):
     data = forms.DateField(
         label='Data',
