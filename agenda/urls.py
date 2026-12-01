@@ -21,4 +21,14 @@ urlpatterns = [
     path('tratamentos/<int:tratamento_id>/objetivos/', views.cadastroGestaoObjetivo, name='cadastroGestaoObjetivo'),
     path('updatePerfil', views.updatePerfilProfissional, name='updatePerfilProfissional'),
     path('pacientes/<int:paciente_id>/editar/', views.pacienteUpdate, name='pacienteUpdate'),
+    path(
+        'pacientes/<int:paciente_id>/excluir/',
+        views.exclusao_paciente,
+        name='exclusaoPaciente',
+    ),
+    path(
+        'pacientes/<int:paciente_id>/inativar/',
+        views.inativacao_paciente,
+        name='inativacaoPaciente',
+    ),
 ]
