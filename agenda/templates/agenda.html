@@ -52,7 +52,20 @@
         <td>{{ consulta.paciente.nome }}</td>
         <td>{{ consulta.data_hora|date:'d/m/Y H:i' }}</td>
         <td>{{ consulta.get_status_display }}</td>
-        <td>{% if consulta.status == 'AGENDADA' %}<a href="{% url 'remarcacaoConsulta' consulta.pk %}">Remarcar</a>{% endif %}</td>
+        <td>
+        {% if consulta.status == 'AGENDADA' %}
+            <a href="{% url 'remarcacaoConsulta' consulta.pk %}">Remarcar</a>
+            <details class="cancelar">
+                <summary>Cancelar</summary>
+                <form method="post" action="{% url 'cancelamentoConsulta' consulta.pk %}">
+                    {% csrf_token %}
+                    <input type="hidden" name="semana" value="{{ inicio_semana|date:'Y-m-d' }}">
+                    <p>O horário será liberado.</p>
+                    <button type="submit" class="perigo">Confirmar cancelamento</button>
+                </form>
+            </details>
+        {% endif %}
+        </td>
     </tr>
     {% empty %}<tr><td colspan="4">Nenhuma consulta nesta semana.</td></tr>{% endfor %}
     </tbody>

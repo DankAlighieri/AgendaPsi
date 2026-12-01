@@ -1,9 +1,9 @@
-from datetime import timedelta
+from datetime import date, timedelta
 from uuid import uuid4
 from django.http import HttpResponseBadRequest
 from .forms import ConsultaForm, HorarioIndividualForm, HorariosLoteForm, LoginForm, ProfissionalFormCadastro, PacienteFormCadastro, ProfissionalFormUpdate,TratamentoFormCadastro,PacienteFormUpdate, GestaoObjetivosForm, StatusObjetivoForm, RemarcacaoForm
 from .models import Consulta, Tratamento, Paciente
-from .services import agendar_consulta, criar_horario_individual, criar_horarios_lote, horarios_futuros, intervalo_semana, agrupar_por_dia, ChaveIdempotenciaReutilizada, ConflitoAgendamento, agendar_consulta, agendamento_ja_processado, remarcar_consulta, ConsultaDesatualizada
+from .services import agendar_consulta, criar_horario_individual, criar_horarios_lote, horarios_futuros, intervalo_semana, agrupar_por_dia, ChaveIdempotenciaReutilizada, ConflitoAgendamento, agendar_consulta, agendamento_ja_processado, remarcar_consulta, ConsultaDesatualizada, cancelar_consulta
 from .decorators import profissional_required
 from django.core.exceptions import ValidationError
 from django.db.models import F
@@ -415,18 +415,25 @@ def cancelamento_consulta(req, consulta_id):
         pk=consulta_id,
         paciente__profissional=req.profissional,
     )
-    if consulta.status == Consulta.Status.CANCELADA:
-        messages.info(req, "A consulta já está cancelada.")
-        return redirect("agendaProfissional")
+    try:
+        cancelou = cancelar_consulta(
+            profissional=req.profissional, consulta_id=consulta.pk
+        )
+    except ValidationError as exc:
+        messages.info(req, exc.messages[0])
+    else:
+        if cancelou:
+            messages.success(req, "Consulta cancelada.")
+        else:
+            messages.info(req, "A consulta já está cancelada.")
 
-    if consulta.status != Consulta.Status.AGENDADA:
-        messages.info(req, "A consulta não está agendada para ser cancelada.")
-        return redirect("agendaProfissional")
-
-    consulta.status = Consulta.Status.CANCELADA
-    consulta.save(update_fields=["status"])
-    messages.success(req, "Consulta cancelada.")
-    return redirect("agendaProfissional")
+    # Volta para a semana em que o profissional estava.
+    destino = reverse("agendaProfissional")
+    try:
+        semana = date.fromisoformat(req.POST.get("semana", ""))
+    except ValueError:
+        return redirect(destino)
+    return redirect(f"{destino}?semana={semana.isoformat()}")
 
 @profissional_required
 def gerenciar_horarios(req):
