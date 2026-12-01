@@ -55,7 +55,7 @@ from .forms import (
 )
 from .models import Agenda, Consulta, ObjetivoTerapeutico, Paciente, Profissional, Tratamento
 from .services import agendar_consulta, horarios_futuros, horarios_padrao
-from .services import ConsultaDesatualizada, remarcar_consulta
+from .services import ConsultaDesatualizada, cancelar_consulta, remarcar_consulta
 from agenda.models import Paciente
 from agenda.views import cadastroPaciente
 
@@ -2325,3 +2325,199 @@ class RemarcacaoConcorrenteTests(TransactionTestCase):
         self.assertEqual(
             OutboxEvent.objects.filter(tipo=OutboxEvent.Tipo.UPDATE_EVENT).count(), 1
         )
+
+
+class CancelamentoOutboxTests(TestCase):
+    def setUp(self):
+        relogio = patch('django.utils.timezone.now', return_value=timezone.make_aware(
+            datetime_.datetime(2026, 10, 26, 7)
+        ))
+        relogio.start()
+        self.addCleanup(relogio.stop)
+        self.profissional = criar_profissional('ana', '0211111')
+        self.outro = criar_profissional('bruno', '0222222')
+        self.client.force_login(self.profissional.user)
+        self.paciente = Paciente.objects.create(
+            profissional=self.profissional, nome='Cliente', telefone='333',
+        )
+        self.horario = self.criar_horario(dia=27)
+        self.consulta = agendar_consulta(
+            profissional=self.profissional, paciente=self.paciente,
+            horario=self.horario,
+        )
+        self.url = reverse('cancelamentoConsulta', args=[self.consulta.pk])
+
+    def criar_horario(self, dia):
+        return Agenda.objects.create(
+            profissional=self.profissional,
+            data_hora=timezone.make_aware(datetime_.datetime(2026, 10, dia, 8)),
+        )
+
+    def cancelar(self, profissional=None):
+        return cancelar_consulta(
+            profissional=profissional or self.profissional,
+            consulta_id=self.consulta.pk,
+        )
+
+    def marcar_criacao(self, **campos):
+        OutboxEvent.objects.filter(tipo=OutboxEvent.Tipo.CREATE_EVENT).update(**campos)
+
+    def eventos(self):
+        return [
+            (evento.tipo, evento.status, evento.versao)
+            for evento in self.consulta.outbox.order_by('pk')
+        ]
+
+    def test_criacao_nunca_enviada_e_exclusao_se_anulam(self):
+        self.assertTrue(self.cancelar())
+
+        self.consulta.refresh_from_db()
+        self.assertEqual(self.consulta.status, Consulta.Status.CANCELADA)
+        self.assertEqual(self.consulta.versao, 1)
+        self.assertEqual(
+            self.consulta.google_sync_status,
+            Consulta.SyncStatusGoogleCalendar.SINCRONIZADO,
+        )
+        self.assertFalse(self.horario.ocupado)
+        self.assertEqual(self.eventos(), [('CREATE_EVENT', 'ANULADO', 0)])
+
+    def test_evento_ja_criado_no_google_gera_exclusao(self):
+        self.marcar_criacao(status=OutboxEvent.Status.PROCESSADO, tentativas=1)
+
+        self.cancelar()
+
+        self.assertEqual(self.eventos(), [
+            ('CREATE_EVENT', 'PROCESSADO', 0), ('DELETE_EVENT', 'PENDENTE', 1),
+        ])
+        exclusao = self.consulta.outbox.get(tipo=OutboxEvent.Tipo.DELETE_EVENT)
+        self.consulta.refresh_from_db()
+        self.assertEqual(
+            exclusao.payload, {'google_event_id': self.consulta.google_event_id}
+        )
+        self.assertEqual(
+            self.consulta.google_sync_status,
+            Consulta.SyncStatusGoogleCalendar.PENDENTE,
+        )
+
+    def test_criacao_ja_tentada_e_anulada_mas_gera_exclusao(self):
+        # A tentativa pode ter chegado ao Google antes de falhar.
+        self.marcar_criacao(tentativas=1)
+        self.cancelar()
+        self.assertEqual(self.eventos(), [
+            ('CREATE_EVENT', 'ANULADO', 0), ('DELETE_EVENT', 'PENDENTE', 1),
+        ])
+
+    def test_criacao_com_falha_definitiva_gera_exclusao(self):
+        self.marcar_criacao(status=OutboxEvent.Status.FALHA, tentativas=5)
+        self.cancelar()
+        self.assertEqual(self.eventos(), [
+            ('CREATE_EVENT', 'FALHA', 0), ('DELETE_EVENT', 'PENDENTE', 1),
+        ])
+
+    def test_remarcacao_pendente_e_anulada(self):
+        self.marcar_criacao(status=OutboxEvent.Status.PROCESSADO, tentativas=1)
+        remarcar_consulta(
+            profissional=self.profissional, consulta_id=self.consulta.pk,
+            horario=self.criar_horario(dia=28), versao=0,
+        )
+
+        self.cancelar()
+
+        self.assertEqual(self.eventos(), [
+            ('CREATE_EVENT', 'PROCESSADO', 0),
+            ('UPDATE_EVENT', 'ANULADO', 1),
+            ('DELETE_EVENT', 'PENDENTE', 2),
+        ])
+
+    def test_remarcada_e_nunca_enviada_nao_gera_exclusao(self):
+        remarcar_consulta(
+            profissional=self.profissional, consulta_id=self.consulta.pk,
+            horario=self.criar_horario(dia=28), versao=0,
+        )
+        self.cancelar()
+        self.assertEqual(self.eventos(), [
+            ('CREATE_EVENT', 'ANULADO', 0), ('UPDATE_EVENT', 'ANULADO', 1),
+        ])
+
+    def test_cancelamento_repetido_nao_altera_nada(self):
+        self.marcar_criacao(status=OutboxEvent.Status.PROCESSADO, tentativas=1)
+        self.assertTrue(self.cancelar())
+        antes = self.eventos()
+
+        self.assertFalse(self.cancelar())
+
+        self.assertEqual(self.eventos(), antes)
+        self.consulta.refresh_from_db()
+        self.assertEqual(self.consulta.versao, 1)
+
+    def test_cancelar_de_novo_consulta_reativada_gera_nova_exclusao(self):
+        self.marcar_criacao(status=OutboxEvent.Status.PROCESSADO, tentativas=1)
+        self.cancelar()
+        Consulta.objects.filter(pk=self.consulta.pk).update(
+            status=Consulta.Status.AGENDADA
+        )
+
+        self.assertTrue(self.cancelar())
+
+        exclusoes = self.consulta.outbox.filter(tipo=OutboxEvent.Tipo.DELETE_EVENT)
+        self.assertEqual(sorted(e.versao for e in exclusoes), [1, 2])
+
+    def test_consulta_realizada_nao_e_cancelada(self):
+        Consulta.objects.filter(pk=self.consulta.pk).update(
+            status=Consulta.Status.REALIZADA
+        )
+        with self.assertRaises(ValidationError):
+            self.cancelar()
+        self.assertEqual(self.eventos(), [('CREATE_EVENT', 'PENDENTE', 0)])
+
+    def test_servico_rejeita_consulta_de_outro_profissional(self):
+        with self.assertRaises(ValidationError):
+            self.cancelar(profissional=self.outro)
+        self.consulta.refresh_from_db()
+        self.assertEqual(self.consulta.status, Consulta.Status.AGENDADA)
+
+    def test_consulta_legada_sem_evento_no_google_nao_gera_exclusao(self):
+        self.consulta.outbox.all().delete()
+        Consulta.objects.filter(pk=self.consulta.pk).update(google_event_id='')
+        self.cancelar()
+        self.assertEqual(self.eventos(), [])
+
+    def test_consulta_com_id_do_google_e_sem_historico_gera_exclusao(self):
+        self.consulta.outbox.all().delete()
+        self.cancelar()
+        self.assertEqual(self.eventos(), [('DELETE_EVENT', 'PENDENTE', 1)])
+
+    def test_falha_ao_gravar_outbox_desfaz_o_cancelamento(self):
+        self.marcar_criacao(status=OutboxEvent.Status.PROCESSADO, tentativas=1)
+        with patch.object(OutboxEvent, 'save', side_effect=RuntimeError('falha')):
+            with self.assertRaises(RuntimeError):
+                self.cancelar()
+        self.consulta.refresh_from_db()
+        self.assertEqual(self.consulta.status, Consulta.Status.AGENDADA)
+        self.assertEqual(self.consulta.versao, 0)
+        self.assertTrue(self.horario.ocupado)
+
+    def test_consulta_cancelada_nao_pode_ser_remarcada(self):
+        destino = self.criar_horario(dia=28)
+        self.cancelar()
+        with self.assertRaises(ValidationError):
+            remarcar_consulta(
+                profissional=self.profissional, consulta_id=self.consulta.pk,
+                horario=destino, versao=0,
+            )
+
+    def test_view_volta_para_a_semana_informada(self):
+        response = self.client.post(self.url, {'semana': '2026-10-26'})
+        self.assertRedirects(
+            response, f'{reverse("agendaProfissional")}?semana=2026-10-26'
+        )
+
+    def test_view_ignora_semana_invalida(self):
+        response = self.client.post(self.url, {'semana': 'https://example.com'})
+        self.assertRedirects(response, reverse('agendaProfissional'))
+
+    def test_agenda_mostra_botao_apenas_para_consulta_agendada(self):
+        agenda = f'{reverse("agendaProfissional")}?semana=2026-10-27'
+        self.assertContains(self.client.get(agenda), f'action="{self.url}"')
+        self.cancelar()
+        self.assertNotContains(self.client.get(agenda), self.url)

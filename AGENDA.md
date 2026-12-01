@@ -129,6 +129,32 @@ Na tabela **Consultas** da agenda, **Remarcar** abre
   a fila deve aplicar os eventos de cada consulta em ordem de versão e criar o
   evento no Google se ele ainda não existir.
 
+## Cancelamento
+
+Na tabela **Consultas** da agenda, **Cancelar** pede confirmação e envia um
+`POST` para `/consultas/<id>/cancelar/`. A regra fica em
+`agenda.services.cancelar_consulta`:
+
+- só consultas agendadas são canceladas; repetir o cancelamento não gera erro;
+- a consulta nunca é apagada: o status muda para `CANCELADA`, `versao` aumenta e
+  o horário fica livre, na mesma transação;
+- os eventos pendentes da consulta passam a `ANULADO`;
+- se nenhum evento teve tentativa de envio, a criação e a exclusão se anulam. Nos
+  demais casos, um `DELETE_EVENT` é gravado na outbox;
+- cancelar pelo Admin não ajusta a outbox.
+
+Quem processar a fila deve, para cada evento:
+
+1. bloquear a linha, incrementar `tentativas` e confirmar a transação **antes**
+   de chamar o Google;
+2. bloquear a linha de novo, ignorar o evento se ele estiver `ANULADO` e manter
+   o bloqueio durante o envio;
+3. tratar a exclusão de um evento inexistente como sucesso.
+
+O cancelamento entende `tentativas == 0` como "nada foi enviado". Se o
+processador chamar o Google antes de salvar a tentativa e cair, o evento ficará
+no Google sem que o cancelamento peça a exclusão.
+
 ## Dados de teste
 
 ```powershell

@@ -3,7 +3,7 @@ from hashlib import sha256
 from itertools import groupby
 from zoneinfo import ZoneInfo
 from django.db import IntegrityError, transaction
-from django.db.models import Exists, OuterRef, Subquery
+from django.db.models import Exists, F, OuterRef, Subquery
 from django.core.exceptions import ValidationError
 from django.utils import timezone
 from datetime import time, timedelta
@@ -298,6 +298,69 @@ def remarcar_consulta(*, profissional, consulta_id, horario, versao):
         raise ConflitoAgendamento(
             'Este horário já está ocupado. Selecione outro horário.'
         ) from exc
+
+
+def cancelar_consulta(*, profissional, consulta_id):
+    """Cancela a consulta, liberando o horário, e ajusta a outbox.
+
+    Devolve False se ela já estava cancelada. A consulta nunca é apagada.
+    """
+    try:
+        with transaction.atomic():
+            # a consulta é resolvida no escopo do profissional
+            consulta = Consulta.objects.select_for_update(of=('self',)).get(
+                pk=consulta_id, paciente__profissional=profissional
+            )
+            if consulta.status == Consulta.Status.CANCELADA:
+                return False
+
+            # O filtro por status vale mesmo sem SELECT ... FOR UPDATE
+            atualizadas = Consulta.objects.filter(
+                pk=consulta.pk, status=Consulta.Status.AGENDADA,
+            ).update(status=Consulta.Status.CANCELADA, versao=F('versao') + 1)
+            if not atualizadas:
+                consulta.refresh_from_db()
+                if consulta.status == Consulta.Status.CANCELADA:
+                    return False
+                raise ValidationError(
+                    'A consulta não está agendada para ser cancelada.'
+                )
+            consulta.refresh_from_db()
+
+            eventos = list(consulta.outbox.select_for_update().order_by('pk'))
+            # Sem nenhuma tentativa de envio, o Google não conhece a consulta:
+            # a criação pendente e a exclusão se anulam.
+            nunca_enviada = any(
+                evento.tipo == OutboxEvent.Tipo.CREATE_EVENT for evento in eventos
+            ) and all(
+                evento.status == OutboxEvent.Status.PENDENTE
+                and evento.tentativas == 0
+                for evento in eventos
+            )
+            consulta.outbox.filter(status=OutboxEvent.Status.PENDENTE).update(
+                status=OutboxEvent.Status.ANULADO
+            )
+
+            # Consulta legada sem google_event_id não tem o que excluir.
+            excluir = bool(consulta.google_event_id) and not nunca_enviada
+            if excluir:
+                OutboxEvent.objects.create(
+                    tipo=OutboxEvent.Tipo.DELETE_EVENT,
+                    consulta=consulta,
+                    versao=consulta.versao,
+                    payload={'google_event_id': consulta.google_event_id},
+                )
+            sincronizacao = Consulta.SyncStatusGoogleCalendar
+            Consulta.objects.filter(pk=consulta.pk).update(
+                google_sync_status=(
+                    sincronizacao.PENDENTE if excluir
+                    else sincronizacao.SINCRONIZADO
+                )
+            )
+            return True
+
+    except Consulta.DoesNotExist as exc:
+        raise ValidationError('Consulta indisponível para este psicólogo.') from exc
 
 
 def _data_hora_local(data, hora):
