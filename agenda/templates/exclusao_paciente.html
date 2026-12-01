@@ -1,0 +1,52 @@
+{% extends "base_agenda.html" %}
+
+{% block title %}Excluir paciente | AgendaPsi{% endblock %}
+
+{% block content %}
+
+<h1>Excluir paciente</h1>
+
+<p><strong>{{ paciente.nome }}</strong> ({{ paciente.get_status_display }})</p>
+
+{% if registros %}
+
+    <p class="errorlist" role="alert">
+        Este paciente não pode ser excluído porque tem registros clínicos:
+        {{ registros|join:", " }}.
+    </p>
+
+{% else %}
+
+    <p>A exclusão é definitiva.</p>
+
+    {% if total_consultas %}
+        <p>Consultas que também serão apagadas: {{ total_consultas }}.</p>
+    {% endif %}
+
+    <form method="post" action="{% url 'exclusaoPaciente' paciente.pk %}">
+        {% csrf_token %}
+        <button type="submit" class="perigo">Confirmar exclusão</button>
+    </form>
+
+{% endif %}
+
+{% if paciente.status == 'ATIVO' %}
+
+    <h2>Inativar em vez de excluir</h2>
+
+    <p>O histórico é preservado e o paciente deixa de aparecer para novas consultas e tratamentos.</p>
+
+    {% if consultas_futuras %}
+        <p><strong>Consultas futuras que serão canceladas: {{ consultas_futuras }}.</strong> Os horários serão liberados.</p>
+    {% endif %}
+
+    <form method="post" action="{% url 'inativacaoPaciente' paciente.pk %}">
+        {% csrf_token %}
+        <button type="submit">Inativar paciente</button>
+    </form>
+
+{% endif %}
+
+<p><a href="{% url 'listarPacientes' %}">Voltar aos meus pacientes</a></p>
+
+{% endblock %}

@@ -84,6 +84,33 @@ python manage.py changepassword email@exemplo.com
 Só nome e telefone são obrigatórios. CPF, e-mail e data de nascimento são
 opcionais, mas validados quando informados. O telefone precisa de DDD.
 
+## Exclusão e inativação de pacientes
+
+Em **Meus pacientes**, **Excluir** abre `/pacientes/<id>/excluir/`. O `GET`
+só mostra a confirmação; o `POST` exclui. A regra fica em
+`agenda.services.excluir_paciente`:
+
+- tratamentos (e seus objetivos), observações e atividades são registros
+  clínicos: se houver algum, nada é apagado e a resposta é `409`;
+- sem registro clínico, o paciente e suas consultas são apagados;
+- verificação e exclusão ficam na mesma transação; as chaves `PROTECT` barram um
+  registro criado durante a operação;
+- cada consulta que pode existir no Google fica com um `DELETE_EVENT` na outbox,
+  que permanece sem vínculo com a consulta. O `payload` leva `google_event_id` e
+  `profissional_id`;
+- excluir pelo Admin respeita o bloqueio clínico, mas não ajusta a outbox.
+
+A tela também oferece **Inativar paciente**
+(`POST /pacientes/<id>/inativar/`). O paciente inativo continua na lista com o
+histórico, mas não aparece para novas consultas nem novos tratamentos. A regra
+fica em `agenda.services.inativar_paciente`:
+
+- as consultas futuras agendadas são canceladas na mesma transação, com as regras
+  de [Cancelamento](#cancelamento); passadas e realizadas não mudam;
+- consultas de paciente inativo não podem ser remarcadas;
+- a reativação é feita pelo Admin e não restaura as consultas canceladas;
+- inativar pelo Admin não cancela consultas.
+
 ## Horários
 
 A grade padrão é criada automaticamente para os próximos 30 dias, de segunda a
@@ -150,6 +177,8 @@ Quem processar a fila deve, para cada evento:
 2. bloquear a linha de novo, ignorar o evento se ele estiver `ANULADO` e manter
    o bloqueio durante o envio;
 3. tratar a exclusão de um evento inexistente como sucesso.
+
+Um `CREATE_EVENT` ou `UPDATE_EVENT` sem consulta (apagada) não deve ser enviado.
 
 O cancelamento entende `tentativas == 0` como "nada foi enviado". Se o
 processador chamar o Google antes de salvar a tentativa e cair, o evento ficará
