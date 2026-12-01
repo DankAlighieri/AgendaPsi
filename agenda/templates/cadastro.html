@@ -81,10 +81,35 @@
         button:hover {
             background: #4338ca;
         }
+
+        button.secundario {
+            background: white;
+            color: #4f46e5;
+            border: 1px solid #4f46e5;
+        }
+
+        button.secundario:hover {
+            background: #eef2ff;
+        }
+
+        .aviso {
+            padding: 12px;
+            margin-bottom: 16px;
+            background: #eef2ff;
+            border-radius: 8px;
+            color: #222;
+        }
+
+        .errorlist {
+            margin-bottom: 8px;
+            list-style: none;
+            color: #a11;
+        }
     </style>
 </head>
 
 <!--script js para enviar um popup-->
+{% block alertas %}
 {% if messages %}
     <script>
         {% for message in messages %}
@@ -92,6 +117,7 @@
         {% endfor %}
     </script>
 {% endif %}
+{% endblock %}
 
 <body>
 
@@ -101,6 +127,7 @@
         <p><a href="{{ link_url }}">{{link_texto}}</a></p>
         <p class="subtitle">{{subtitulo}}</p>
 
+        {% block formulario %}
         <form method="POST">
             <!--Enviando os dados para o backend via post-->
             {% csrf_token %}
@@ -108,6 +135,7 @@
             {{ form }}
             <button type="submit">{{texto_botao}}</button>
         </form>
+        {% endblock %}
 
     </div>
 

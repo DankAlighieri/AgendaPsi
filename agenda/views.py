@@ -5,6 +5,8 @@ from .forms import ConsultaForm, HorarioIndividualForm, HorariosLoteForm, LoginF
 from .models import Consulta, Tratamento, Paciente
 from .services import agendar_consulta, criar_horario_individual, criar_horarios_lote, horarios_futuros, intervalo_semana, agrupar_por_dia, ChaveIdempotenciaReutilizada, ConflitoAgendamento, agendar_consulta, agendamento_ja_processado, remarcar_consulta, ConsultaDesatualizada, cancelar_consulta
 from .services import PacienteComRegistrosClinicos, excluir_paciente, inativar_paciente, registros_clinicos
+from .cadastro import CadastroIndisponivel, CodigoInvalido, ErroDeCadastro, FalhaNoEnvio, LimiteDeEnvio, buscar_pendente, confirmar_cadastro, iniciar_cadastro, reenviar_codigo
+from .forms import CodigoConfirmacaoForm
 from .decorators import profissional_required
 from django.core.exceptions import ValidationError
 from django.db.models import F
@@ -17,6 +19,8 @@ from django.views.decorators.http import require_POST
 from django.core.paginator import Paginator
 from django.utils import timezone
 from django.db.models import Exists, OuterRef
+
+SESSAO_CADASTRO = "cadastro_pendente"
 
 def _renderizar_agenda(req):
     profissional = req.profissional
@@ -44,16 +48,27 @@ def index(req):
     return _renderizar_agenda(req)
 
 def cadastroProfissional(req):
+    status = 200
     if req.method == "POST":
         form = ProfissionalFormCadastro(req.POST)
         if form.is_valid():
+            dados = {
+                campo: form.cleaned_data[campo]
+                for campo in ("nome", "email", "telefone", "crp", "senha")
+            }
             try:
-                form.save()
-            except ValidationError as exec:
-                form.add_error(None, exec)
+                cadastro = iniciar_cadastro(**dados)
+            except LimiteDeEnvio as exc:
+                form.add_error(None, exc)
+                status = 429
+            except FalhaNoEnvio as exc:
+                form.add_error(None, exc)
+                status = 503
             else:
-                messages.success(req, "Cadastro efetuado com sucesso!")
-                return redirect("login")
+                # Só este navegador pode confirmar este cadastro.
+                req.session[SESSAO_CADASTRO] = str(cadastro.pk)
+                messages.success(req, "Enviamos um código para o seu e-mail.")
+                return redirect("confirmarCadastro")
     else:
         form = ProfissionalFormCadastro()
     return render(req, "cadastro.html", {
@@ -63,7 +78,52 @@ def cadastroProfissional(req):
         "link_url": reverse("index"),
         "link_texto": "Voltar à agenda",
         "texto_botao": "Cadastrar",
-        })
+        }, status=status)
+
+def confirmarCadastro(req):
+    cadastro = buscar_pendente(req.session.get(SESSAO_CADASTRO))
+    if cadastro is None:
+        req.session.pop(SESSAO_CADASTRO, None)
+        messages.info(req, "Preencha os dados para receber um código.")
+        return redirect("cadastroProfissional")
+
+    form = CodigoConfirmacaoForm(req.POST if req.method == "POST" else None)
+
+    if req.method == "POST" and form.is_valid():
+        try:
+            confirmar_cadastro(cadastro.pk, form.cleaned_data["codigo"])
+        except CodigoInvalido as exc:
+            form.add_error("codigo", exc)
+        except CadastroIndisponivel as exc:
+            req.session.pop(SESSAO_CADASTRO, None)
+            messages.error(req, exc.messages[0])
+            return redirect("cadastroProfissional")
+        else:
+            req.session.pop(SESSAO_CADASTRO, None)
+            messages.success(req, "Cadastro efetuado com sucesso!")
+            return redirect("login")
+
+    return render(req, "confirmar_email.html", {
+        "form": form,
+        "titulo": "Confirme seu e-mail",
+        "subtitulo": f"Digite o código enviado para {cadastro.email}.",
+        "link_url": reverse("cadastroProfissional"),
+        "link_texto": "Corrigir meus dados",
+        "texto_botao": "Confirmar e concluir cadastro",
+    })
+
+@require_POST
+def reenviarCodigo(req):
+    try:
+        reenviar_codigo(req.session.get(SESSAO_CADASTRO))
+    except CadastroIndisponivel as exc:
+        messages.error(req, exc.messages[0])
+        return redirect("cadastroProfissional")
+    except ErroDeCadastro as exc:
+        messages.error(req, exc.messages[0])
+    else:
+        messages.success(req, "Enviamos um novo código. O anterior deixou de valer.")
+    return redirect("confirmarCadastro")
 
 @profissional_required
 def cadastroTratamento(req):
