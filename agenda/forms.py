@@ -46,10 +46,10 @@ class TratamentoFormCadastro(forms.ModelForm):
 
     def __init__(self, *args, profissional=None, **kwargs):
         super().__init__(*args, **kwargs)
+        pacientes = Paciente.objects.filter(status=Paciente.Status.ATIVO)
         if profissional is not None:
-            self.fields["paciente"].queryset = Paciente.objects.filter(
-                profissional=profissional
-            ).order_by("nome")
+            pacientes = pacientes.filter(profissional=profissional)
+        self.fields["paciente"].queryset = pacientes.order_by("nome")
 
     def clean(self):
         cleaned = super().clean()
@@ -421,7 +421,9 @@ class ConsultaForm(forms.Form):
 
     def __init__(self, *args, profissional, **kwargs):
         super().__init__(*args, **kwargs)
-        self.fields['paciente'].queryset = profissional.pacientes.order_by('nome')
+        self.fields['paciente'].queryset = profissional.pacientes.filter(
+            status=Paciente.Status.ATIVO
+        ).order_by('nome')
         self.fields['agenda'].queryset = horarios_futuros(profissional).filter(
             reservado=False
         ).select_related('profissional')
