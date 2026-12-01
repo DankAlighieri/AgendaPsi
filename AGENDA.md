@@ -28,10 +28,41 @@ Os demais comandos `python` deste documento usam o mesmo interpretador do
 `.venv`. Sem o script, instale com `pip install -r requirements.txt` e rode
 `python manage.py migrate`.
 
-1. Cadastre um profissional em `/cadastroProfissional/` e entre em `/login/`.
+1. Cadastre um profissional em `/cadastroProfissional/`, informe o código
+   recebido por e-mail (no desenvolvimento ele aparece no terminal do servidor)
+   e entre em `/login/`.
 2. Cadastre os pacientes em `/cadastroPaciente`.
 3. Em **Cadastrar nova consulta**, selecione o paciente e um horário livre.
 4. A página inicial e `/agenda/` mostram os horários livres e ocupados.
+
+## Confirmação de e-mail no cadastro
+
+Enviar o formulário de cadastro não cria a conta. Os dados ficam em
+`CadastroPendente` (senha e código só como hash), um código de 6 dígitos é
+enviado e a conta nasce quando ele é informado em
+`/cadastroProfissional/confirmar/`. A regra fica em `agenda/cadastro.py`:
+
+- o código vale 10 minutos e aceita até 5 tentativas;
+- **Reenviar código** gera outro e invalida o anterior, com intervalo mínimo de
+  1 minuto e até 5 envios por e-mail por hora;
+- o cadastro pendente vale 1 hora e só pode ser confirmado no navegador que o
+  enviou;
+- se o envio falhar, a tela avisa e nenhuma conta é criada;
+- profissionais já existentes não precisam confirmar.
+
+### Envio de e-mail
+
+Sem `SMTP_HOST`, o e-mail é impresso no terminal. Para enviar de verdade, defina
+as variáveis de ambiente antes de iniciar o servidor (obrigatório na hospedagem):
+
+| Variável | Uso |
+| --- | --- |
+| `SMTP_HOST` | Servidor SMTP |
+| `SMTP_PORT` | Padrão `587` (STARTTLS); `465` usa SSL |
+| `SMTP_USER` e `SMTP_PASSWORD` | Credenciais, nunca versionadas |
+| `DEFAULT_FROM_EMAIL` | Remetente |
+
+Para testar: `python manage.py sendtestemail destino@exemplo.com`.
 
 ## Acesso e isolamento
 

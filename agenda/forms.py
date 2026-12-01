@@ -327,38 +327,20 @@ class ProfissionalFormCadastro(forms.ModelForm):
                 self.add_error("senha", exec)
         return cleaned
 
-    def save(self, commit=True):
-        profissional = super().save(commit=False)
-        User = get_user_model()
-
-        try:
-            with transaction.atomic():
-                user = User.objects.create_user(
-                    username=self.cleaned_data["email"],
-                    email=self.cleaned_data["email"],
-                    password=self.cleaned_data["senha"]
-                )
-                profissional.user = user
-                if commit:
-                    profissional.save()
-        except IntegrityError:
-            erros = self._campos_em_conflito()
-            if not erros:
-                raise
-            raise forms.ValidationError(erros)
-        return profissional
-
-    def _campos_em_conflito(self):
-        email = self.cleaned_data["email"]
-        erros = {}
-        if (
-            Profissional.objects.filter(email__iexact=email).exists()
-            or get_user_model().objects.filter(username__iexact=email).exists()
-        ):
-            erros["email"] = "Já existe um profissional com este e-mail."
-        if Profissional.objects.filter(crp=self.cleaned_data["crp"]).exists():
-            erros["crp"] = "Já existe um profissional com este CRP."
-        return erros
+# Este formulário só valida: a conta é criada em agenda.cadastro,
+# depois da confirmação do e-mail.
+class CodigoConfirmacaoForm(forms.Form):
+    codigo = forms.RegexField(
+        label="Código de confirmação",
+        regex=r"\A[0-9]{6}\Z",
+        error_messages={"invalid": "Digite os 6 dígitos do código."},
+        widget=forms.TextInput(attrs={
+            "inputmode": "numeric",
+            "autocomplete": "one-time-code",
+            "maxlength": "6",
+            "autofocus": True,
+        }),
+    )
 
 class ProfissionalFormUpdate(forms.ModelForm):
     class Meta:
