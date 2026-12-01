@@ -12,6 +12,7 @@ from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.core.management import call_command
 from django.db import IntegrityError, connection, transaction
+from django.forms.models import modelform_factory
 from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature,Client
 from django.urls import reverse
 from django.utils import timezone
@@ -52,8 +53,9 @@ from .forms import (
     ProfissionalFormUpdate,
     TratamentoFormCadastro
 )
-from .models import Agenda, Consulta, Paciente, Profissional, Tratamento
-from .services import agendar_consulta, horarios_padrao
+from .models import Agenda, Consulta, ObjetivoTerapeutico, Paciente, Profissional, Tratamento
+from .services import agendar_consulta, horarios_futuros, horarios_padrao
+from .services import ConsultaDesatualizada, remarcar_consulta
 from agenda.models import Paciente
 from agenda.views import cadastroPaciente
 
@@ -738,7 +740,7 @@ class AgendamentoTests(TestCase):
                 chave_idempotencia='9c43d2c8-fcb8-4ed1-af6b-4495e1d239ca',
             )
 
-    def lote(self, hora=datetime.time(14), semanas=8, chave=None):
+    def lote(self, hora=datetime_.time(14), semanas=8, chave=None):
         return criar_horarios_lote(
             profissional=self.profissional,
             data_inicio=timezone.localdate(),
@@ -2033,3 +2035,293 @@ class ListarPacientesTests(TestCase):
         ]
 
         self.assertEqual(nomes, sorted(nomes))
+
+
+class RemarcacaoTests(TestCase):
+    def setUp(self):
+        relogio = patch('django.utils.timezone.now', return_value=timezone.make_aware(
+            datetime_.datetime(2026, 10, 26, 7)
+        ))
+        relogio.start()
+        self.addCleanup(relogio.stop)
+        self.profissional = criar_profissional('ana', '0211111')
+        self.outro = criar_profissional('bruno', '0222222')
+        self.client.force_login(self.profissional.user)
+        self.paciente = Paciente.objects.create(
+            profissional=self.profissional, nome='Cliente', telefone='333',
+        )
+        self.antigo = self.criar_horario(dia=27, hora=8)
+        self.novo = self.criar_horario(dia=28, hora=9)
+        self.consulta = agendar_consulta(
+            profissional=self.profissional, paciente=self.paciente, horario=self.antigo,
+        )
+        self.url = reverse('remarcacaoConsulta', args=[self.consulta.pk])
+
+    def criar_horario(self, dia, hora, profissional=None):
+        return Agenda.objects.create(
+            profissional=profissional or self.profissional,
+            data_hora=timezone.make_aware(datetime_.datetime(2026, 10, dia, hora)),
+        )
+
+    def remarcar(self, horario=None, versao=0):
+        return remarcar_consulta(
+            profissional=self.profissional, consulta_id=self.consulta.pk,
+            horario=horario or self.novo, versao=versao,
+        )
+
+    def ocupar(self, horario):
+        paciente = Paciente.objects.create(
+            profissional=horario.profissional, nome='Segundo', telefone='555',
+        )
+        return agendar_consulta(
+            profissional=horario.profissional, paciente=paciente, horario=horario,
+        )
+
+    def assert_sem_alteracao(self):
+        self.consulta.refresh_from_db()
+        self.assertEqual(self.consulta.agenda, self.antigo)
+        self.assertEqual(self.consulta.data_hora, self.antigo.data_hora)
+        self.assertEqual(self.consulta.versao, 0)
+        self.assertFalse(
+            OutboxEvent.objects.filter(tipo=OutboxEvent.Tipo.UPDATE_EVENT).exists()
+        )
+
+    def test_move_a_mesma_consulta_e_libera_o_horario_antigo(self):
+        google_event_id = self.consulta.google_event_id
+        Consulta.objects.filter(pk=self.consulta.pk).update(
+            google_sync_status=Consulta.SyncStatusGoogleCalendar.SINCRONIZADO
+        )
+
+        remarcada = self.remarcar()
+
+        self.assertEqual(remarcada.pk, self.consulta.pk)
+        self.assertEqual(Consulta.objects.count(), 1)
+        self.assertEqual(remarcada.agenda, self.novo)
+        self.assertEqual(remarcada.data_hora, self.novo.data_hora)
+        self.assertEqual(remarcada.status, Consulta.Status.AGENDADA)
+        self.assertEqual(remarcada.versao, 1)
+        self.assertEqual(remarcada.google_event_id, google_event_id)
+        self.assertEqual(
+            remarcada.google_sync_status, Consulta.SyncStatusGoogleCalendar.PENDENTE
+        )
+        self.assertFalse(self.antigo.ocupado)
+        self.assertTrue(self.novo.ocupado)
+        self.ocupar(self.antigo)
+
+    def test_grava_um_evento_de_atualizacao_por_versao(self):
+        self.remarcar()
+        self.remarcar(horario=self.antigo, versao=1)
+
+        eventos = OutboxEvent.objects.filter(
+            tipo=OutboxEvent.Tipo.UPDATE_EVENT
+        ).order_by('versao')
+        self.assertEqual([evento.versao for evento in eventos], [1, 2])
+        for evento in eventos:
+            self.assertEqual(evento.status, OutboxEvent.Status.PENDENTE)
+            self.assertEqual(
+                evento.payload, {'google_event_id': self.consulta.google_event_id}
+            )
+
+    def test_banco_impede_dois_eventos_de_atualizacao_na_mesma_versao(self):
+        self.remarcar()
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            OutboxEvent.objects.create(
+                tipo=OutboxEvent.Tipo.UPDATE_EVENT, consulta=self.consulta, versao=1,
+            )
+
+    def test_destino_ocupado_levanta_conflito(self):
+        self.ocupar(self.novo)
+        with self.assertRaises(ConflitoAgendamento):
+            self.remarcar()
+        self.assert_sem_alteracao()
+
+    def test_destino_com_consulta_cancelada_e_aceito(self):
+        cancelada = self.ocupar(self.novo)
+        cancelada.status = Consulta.Status.CANCELADA
+        cancelada.save()
+        self.assertEqual(self.remarcar().agenda, self.novo)
+
+    def test_corrida_barrada_pelo_banco_vira_conflito(self):
+        # A checagem por data/hora não vê o vínculo; o índice parcial barra.
+        concorrente = self.ocupar(self.criar_horario(dia=29, hora=10))
+        Consulta.objects.filter(pk=concorrente.pk).update(agenda=self.novo)
+        with self.assertRaises(ConflitoAgendamento):
+            self.remarcar()
+        self.assert_sem_alteracao()
+
+    def test_rejeita_horario_de_outro_profissional(self):
+        externo = self.criar_horario(dia=28, hora=10, profissional=self.outro)
+        with self.assertRaises(ValidationError):
+            self.remarcar(horario=externo)
+        self.assert_sem_alteracao()
+
+    def test_servico_rejeita_consulta_de_outro_profissional(self):
+        externo = self.criar_horario(dia=28, hora=10, profissional=self.outro)
+        with self.assertRaises(ValidationError):
+            remarcar_consulta(
+                profissional=self.outro, consulta_id=self.consulta.pk,
+                horario=externo, versao=0,
+            )
+        self.assert_sem_alteracao()
+
+    def test_rejeita_horario_passado(self):
+        passado = self.criar_horario(dia=23, hora=9)
+        with self.assertRaises(ValidationError):
+            self.remarcar(horario=passado)
+        self.assert_sem_alteracao()
+
+    def test_somente_consulta_agendada_pode_ser_remarcada(self):
+        for situacao in (Consulta.Status.REALIZADA, Consulta.Status.CANCELADA):
+            with self.subTest(situacao=situacao):
+                Consulta.objects.filter(pk=self.consulta.pk).update(status=situacao)
+                with self.assertRaises(ValidationError):
+                    self.remarcar()
+                self.assert_sem_alteracao()
+                response = self.client.post(
+                    self.url, {'agenda': self.novo.pk, 'versao': 0}
+                )
+                self.assertRedirects(response, reverse('agendaProfissional'))
+                self.assert_sem_alteracao()
+
+    def test_versao_desatualizada_e_rejeitada(self):
+        self.remarcar()
+        terceiro = self.criar_horario(dia=29, hora=10)
+        with self.assertRaises(ConsultaDesatualizada):
+            self.remarcar(horario=terceiro, versao=0)
+        self.consulta.refresh_from_db()
+        self.assertEqual(self.consulta.agenda, self.novo)
+
+    def test_repetir_a_mesma_remarcacao_nao_duplica_evento(self):
+        self.remarcar()
+        self.assertEqual(self.remarcar(versao=0).versao, 1)
+        self.assertEqual(
+            OutboxEvent.objects.filter(tipo=OutboxEvent.Tipo.UPDATE_EVENT).count(), 1
+        )
+
+    def test_falha_ao_gravar_outbox_desfaz_a_remarcacao(self):
+        with patch.object(OutboxEvent, 'save', side_effect=RuntimeError('falha')):
+            with self.assertRaises(RuntimeError):
+                self.remarcar()
+        self.assert_sem_alteracao()
+
+    def test_consulta_legada_ganha_horario_e_google_event_id(self):
+        Consulta.objects.filter(pk=self.consulta.pk).update(
+            agenda=None, google_event_id=''
+        )
+        remarcada = self.remarcar()
+        self.assertEqual(remarcada.agenda, self.novo)
+        self.assertEqual(remarcada.google_event_id, google_event_id_para(remarcada.pk))
+
+    def test_tela_mostra_horario_atual_e_somente_horarios_livres(self):
+        response = self.client.get(self.url)
+        self.assertContains(response, '27/10/2026 08:00')
+        opcoes = response.context['form'].fields['agenda'].queryset
+        self.assertIn(self.novo, opcoes)
+        self.assertNotIn(self.antigo, opcoes)
+        self.assertEqual(response.context['form']['versao'].value(), 0)
+
+    def test_view_remarca_e_abre_a_semana_do_novo_horario(self):
+        response = self.client.post(self.url, {'agenda': self.novo.pk, 'versao': 0})
+        self.assertRedirects(
+            response, f'{reverse("agendaProfissional")}?semana=2026-10-28'
+        )
+        self.consulta.refresh_from_db()
+        self.assertEqual(self.consulta.agenda, self.novo)
+
+    def test_view_reenvio_nao_altera_de_novo(self):
+        dados = {'agenda': self.novo.pk, 'versao': 0}
+        self.client.post(self.url, dados)
+        response = self.client.post(self.url, dados)
+        self.assertRedirects(response, reverse('agendaProfissional'))
+        self.consulta.refresh_from_db()
+        self.assertEqual(self.consulta.versao, 1)
+
+    def test_view_nao_aceita_destino_ocupado(self):
+        self.ocupar(self.novo)
+        response = self.client.post(self.url, {'agenda': self.novo.pk, 'versao': 0})
+        self.assertContains(response, 'Este horário não está disponível')
+        self.assert_sem_alteracao()
+
+    def test_view_responde_409_quando_o_destino_e_tomado_durante_o_envio(self):
+        with patch(
+            'agenda.views.remarcar_consulta',
+            side_effect=ConflitoAgendamento('Este horário já está ocupado.'),
+        ):
+            response = self.client.post(
+                self.url, {'agenda': self.novo.pk, 'versao': 0}
+            )
+        self.assertContains(response, 'já está ocupado', status_code=409)
+
+    def test_view_com_versao_desatualizada_recarrega_a_tela(self):
+        self.remarcar()
+        terceiro = self.criar_horario(dia=29, hora=10)
+        response = self.client.post(
+            self.url, {'agenda': terceiro.pk, 'versao': 0}, follow=True
+        )
+        self.assertRedirects(response, self.url)
+        self.assertContains(response, 'alterada em outro acesso')
+        self.assertEqual(response.context['form']['versao'].value(), 1)
+
+    def test_view_consulta_alheia_ou_inexistente_responde_404(self):
+        self.client.force_login(self.outro.user)
+        inexistente = reverse('remarcacaoConsulta', args=[999999])
+        for url in (self.url, inexistente):
+            with self.subTest(url=url):
+                self.assertEqual(self.client.get(url).status_code, 404)
+                response = self.client.post(url, {'agenda': self.novo.pk, 'versao': 0})
+                self.assertEqual(response.status_code, 404)
+        self.assert_sem_alteracao()
+
+    def test_view_exige_login(self):
+        self.client.logout()
+        response = self.client.post(self.url, {'agenda': self.novo.pk, 'versao': 0})
+        self.assertRedirects(response, f'{reverse("login")}?next={self.url}')
+        self.assert_sem_alteracao()
+
+    def test_agenda_oferece_remarcar_apenas_para_consulta_agendada(self):
+        agenda = f'{reverse("agendaProfissional")}?semana=2026-10-27'
+        self.assertContains(self.client.get(agenda), self.url)
+        Consulta.objects.filter(pk=self.consulta.pk).update(
+            status=Consulta.Status.REALIZADA
+        )
+        self.assertNotContains(self.client.get(agenda), self.url)
+
+
+@skipUnlessDBFeature('has_select_for_update')
+class RemarcacaoConcorrenteTests(TransactionTestCase):
+    """Em SQLite (sem SELECT ... FOR UPDATE) esta classe é pulada."""
+
+    def test_remarcacoes_simultaneas_para_o_mesmo_destino(self):
+        profissional = criar_profissional('ana', '0211111')
+        horarios = [
+            Agenda.objects.create(
+                profissional=profissional,
+                data_hora=timezone.now() + timedelta(days=dias),
+            )
+            for dias in (2, 3, 4)
+        ]
+        destino = horarios.pop()
+        consultas = [
+            agendar_consulta(
+                profissional=profissional, horario=horario,
+                paciente=Paciente.objects.create(
+                    profissional=profissional, nome=f'P{i}', telefone=str(100 + i)
+                ),
+            )
+            for i, horario in enumerate(horarios)
+        ]
+        resultados = executar_em_paralelo([
+            (lambda c=c: remarcar_consulta(
+                profissional=profissional, consulta_id=c.pk,
+                horario=destino, versao=0,
+            ))
+            for c in consultas
+        ])
+        sucessos = [r for r in resultados if isinstance(r, Consulta)]
+        conflitos = [r for r in resultados if isinstance(r, ConflitoAgendamento)]
+        self.assertEqual(len(sucessos), 1, resultados)
+        self.assertEqual(len(conflitos), 1, resultados)
+        self.assertEqual(Consulta.objects.filter(agenda=destino).count(), 1)
+        self.assertEqual(
+            OutboxEvent.objects.filter(tipo=OutboxEvent.Tipo.UPDATE_EVENT).count(), 1
+        )
