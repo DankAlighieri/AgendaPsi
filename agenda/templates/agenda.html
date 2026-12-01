@@ -45,11 +45,16 @@
 <h2>Consultas</h2>
 <div class="table-scroll">
 <table>
-    <thead><tr><th>Cliente</th><th>Data e horário</th><th>Status</th></tr></thead>
+    <thead><tr><th>Cliente</th><th>Data e horário</th><th>Status</th><th>Ações</th></tr></thead>
     <tbody>
     {% for consulta in consultas %}
-    <tr><td>{{ consulta.paciente.nome }}</td><td>{{ consulta.data_hora|date:'d/m/Y H:i' }}</td><td>{{ consulta.get_status_display }}</td></tr>
-    {% empty %}<tr><td colspan="3">Nenhuma consulta nesta semana.</td></tr>{% endfor %}
+    <tr>
+        <td>{{ consulta.paciente.nome }}</td>
+        <td>{{ consulta.data_hora|date:'d/m/Y H:i' }}</td>
+        <td>{{ consulta.get_status_display }}</td>
+        <td>{% if consulta.status == 'AGENDADA' %}<a href="{% url 'remarcacaoConsulta' consulta.pk %}">Remarcar</a>{% endif %}</td>
+    </tr>
+    {% empty %}<tr><td colspan="4">Nenhuma consulta nesta semana.</td></tr>{% endfor %}
     </tbody>
 </table>
 </div>

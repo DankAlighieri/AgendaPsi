@@ -1,0 +1,17 @@
+{% extends 'base_agenda.html' %}
+{% block title %}Remarcar consulta{% endblock %}
+{% block content %}
+<h1>Remarcar consulta</h1>
+<p><strong>Cliente:</strong> {{ consulta.paciente.nome }}</p>
+<p><strong>Horário atual:</strong> {{ consulta.data_hora|date:'d/m/Y H:i' }}</p>
+<p>Escolha um novo horário livre. Horários no fuso de São Paulo.</p>
+{% if not form.fields.agenda.queryset.exists %}
+<p>Não há horários livres. <a href="{% url 'gerenciarHorarios' %}">Cadastre um horário</a> antes de remarcar.</p>
+{% endif %}
+<form method="post">
+    {% csrf_token %}
+    {{ form.as_p }}
+    <button type="submit">Remarcar consulta</button>
+</form>
+<p><a href="{% url 'agendaProfissional' %}">Voltar à agenda sem alterar</a></p>
+{% endblock %}

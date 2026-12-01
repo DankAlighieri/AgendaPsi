@@ -213,6 +213,93 @@ def agendar_consulta(*, profissional, paciente, horario, chave_idempotencia=None
             'Este horário já está ocupado. Selecione outro horário.'
         ) from exc
 
+class ConsultaDesatualizada(ConflitoAgendamento):
+    """A consulta mudou depois que a tela de remarcação foi aberta."""
+
+
+def remarcar_consulta(*, profissional, consulta_id, horario, versao):
+    """Move a consulta para outro horário livre e grava o evento na outbox.
+
+    `versao` é a versão que o profissional viu ao escolher o novo horário.
+    Se a consulta já está no horário pedido, nada muda.
+    """
+    try:
+        with transaction.atomic():
+            # a consulta é resolvida no escopo do profissional
+            consulta = Consulta.objects.select_for_update(of=('self',)).get(
+                pk=consulta_id, paciente__profissional=profissional
+            )
+            if consulta.status != Consulta.Status.AGENDADA:
+                raise ValidationError('Só consultas agendadas podem ser remarcadas.')
+
+            # evitar deadlock
+            ids = {horario.pk, consulta.agenda_id} - {None}
+            bloqueados = {
+                item.pk: item
+                for item in Agenda.objects.select_for_update()
+                .filter(pk__in=ids, profissional=profissional)
+                .order_by('pk')
+            }
+            destino = bloqueados.get(horario.pk)
+            if destino is None:
+                raise ValidationError('Horário indisponível para este psicólogo.')
+
+            # reenvio de uma remarcação já feita
+            if destino.data_hora == consulta.data_hora:
+                return consulta
+            if consulta.versao != versao:
+                raise ConsultaDesatualizada(
+                    'A consulta foi alterada em outro acesso. '
+                    'Confira o horário atual e tente novamente.'
+                )
+            if destino.data_hora <= timezone.now():
+                raise ValidationError('Selecione um horário no futuro.')
+
+            # com o lock, a checagem é confiável (inclui consulta legada)
+            ocupado = Consulta.objects.filter(
+                paciente__profissional=profissional, data_hora=destino.data_hora,
+            ).exclude(status=Consulta.Status.CANCELADA).exclude(pk=consulta.pk).exists()
+            if ocupado:
+                raise ConflitoAgendamento(
+                    'Este horário já está ocupado. Selecione outro horário.'
+                )
+
+            google_event_id = (
+                consulta.google_event_id or google_event_id_para(consulta.pk)
+            )
+            atualizadas = Consulta.objects.filter(
+                pk=consulta.pk, versao=versao, status=Consulta.Status.AGENDADA,
+            ).update(
+                agenda=destino,
+                data_hora=destino.data_hora,
+                versao=versao + 1,
+                google_event_id=google_event_id,
+                google_sync_status=Consulta.SyncStatusGoogleCalendar.PENDENTE,
+            )
+            if not atualizadas:
+                raise ConsultaDesatualizada(
+                    'A consulta foi alterada em outro acesso. '
+                    'Confira o horário atual e tente novamente.'
+                )
+
+            consulta.refresh_from_db()
+            OutboxEvent.objects.create(
+                tipo=OutboxEvent.Tipo.UPDATE_EVENT,
+                consulta=consulta,
+                versao=consulta.versao,
+                payload={'google_event_id': google_event_id},
+            )
+            return consulta
+
+    except Consulta.DoesNotExist as exc:
+        raise ValidationError('Consulta indisponível para este psicólogo.') from exc
+    except IntegrityError as exc:
+        # Corrida pelo mesmo destino: o índice parcial barra a segunda.
+        raise ConflitoAgendamento(
+            'Este horário já está ocupado. Selecione outro horário.'
+        ) from exc
+
+
 def _data_hora_local(data, hora):
     zona = ZoneInfo('America/Sao_Paulo')
     data_hora_sem_fuso = datetime.combine(data, hora)
