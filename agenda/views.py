@@ -4,6 +4,7 @@ from django.http import HttpResponseBadRequest
 from .forms import ConsultaForm, HorarioIndividualForm, HorariosLoteForm, LoginForm, ProfissionalFormCadastro, PacienteFormCadastro, ProfissionalFormUpdate,TratamentoFormCadastro,PacienteFormUpdate, GestaoObjetivosForm, StatusObjetivoForm, RemarcacaoForm
 from .models import Consulta, Tratamento, Paciente
 from .services import agendar_consulta, criar_horario_individual, criar_horarios_lote, horarios_futuros, intervalo_semana, agrupar_por_dia, ChaveIdempotenciaReutilizada, ConflitoAgendamento, agendar_consulta, agendamento_ja_processado, remarcar_consulta, ConsultaDesatualizada, cancelar_consulta
+from .services import PacienteComRegistrosClinicos, excluir_paciente, inativar_paciente, registros_clinicos
 from .decorators import profissional_required
 from django.core.exceptions import ValidationError
 from django.db.models import F
@@ -296,6 +297,56 @@ def listarPacientes(req):
         "busca": busca,
         "tratamento_ativo": tratamento_ativo,
     })
+
+@profissional_required
+def exclusao_paciente(req, paciente_id):
+    """GET mostra a confirmação; só o POST exclui."""
+    paciente = get_object_or_404(req.profissional.pacientes, pk=paciente_id)
+    status = 200
+
+    if req.method == "POST":
+        try:
+            excluir_paciente(
+                profissional=req.profissional, paciente_id=paciente.pk
+            )
+        except PacienteComRegistrosClinicos:
+            # A tela lista os registros que bloqueiam e oferece a inativação.
+            status = 409
+        except ValidationError as exc:
+            messages.info(req, exc.messages[0])
+            return redirect("listarPacientes")
+        else:
+            messages.success(req, "Paciente excluído.")
+            return redirect("listarPacientes")
+
+    return render(req, "exclusao_paciente.html", {
+        "paciente": paciente,
+        "registros": registros_clinicos(paciente.pk),
+        "total_consultas": paciente.consultas.count(),
+        "consultas_futuras": paciente.consultas.filter(
+            status=Consulta.Status.AGENDADA, data_hora__gt=timezone.now(),
+        ).count(),
+    }, status=status)
+
+@profissional_required
+@require_POST
+def inativacao_paciente(req, paciente_id):
+    paciente = get_object_or_404(req.profissional.pacientes, pk=paciente_id)
+    try:
+        canceladas = inativar_paciente(
+            profissional=req.profissional, paciente_id=paciente.pk
+        )
+    except ValidationError as exc:
+        messages.info(req, exc.messages[0])
+    else:
+        if canceladas is None:
+            messages.info(req, "O paciente já está inativo.")
+        else:
+            mensagem = "Paciente inativado. O histórico foi preservado."
+            if canceladas:
+                mensagem += f" Consultas futuras canceladas: {canceladas}."
+            messages.success(req, mensagem)
+    return redirect("listarPacientes")
 
 @profissional_required
 def agenda_profissional(req):
