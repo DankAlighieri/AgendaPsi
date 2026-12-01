@@ -738,7 +738,7 @@ class AgendamentoTests(TestCase):
                 chave_idempotencia='9c43d2c8-fcb8-4ed1-af6b-4495e1d239ca',
             )
 
-    def lote(self, hora=datetime_.time(14), semanas=8, chave=None):
+    def lote(self, hora=datetime.time(14), semanas=8, chave=None):
         return criar_horarios_lote(
             profissional=self.profissional,
             data_inicio=timezone.localdate(),
@@ -1875,3 +1875,161 @@ class AgendamentoConcorrenteTests(TransactionTestCase):
         self.assertEqual(self.ativas().count(), 1)
         self.assertEqual(OutboxEvent.objects.count(), 1)
         self.assertEqual(RequisicaoIdempotente.objects.count(), 1)
+
+class ListarPacientesTests(TestCase):
+
+    def setUp(self):
+        self.ana = criar_profissional("ana", "0211111")
+        self.bruno = criar_profissional("bruno", "0222222")
+
+        self.client.force_login(self.ana.user)
+
+        self.paciente_ana = Paciente.objects.create(
+            profissional=self.ana,
+            nome="Maria Oliveira",
+            telefone="87999990001",
+        )
+
+        self.paciente_ana2 = Paciente.objects.create(
+            profissional=self.ana,
+            nome="João Santos",
+            telefone="87999990002",
+        )
+
+        self.paciente_bruno = Paciente.objects.create(
+            profissional=self.bruno,
+            nome="Maria Sigilosa",
+            telefone="87999990003",
+        )
+
+    def criar_tratamento(self, paciente, ativo=True):
+        return Tratamento.objects.create(
+            paciente=paciente,
+            data_inicio=timezone.localdate(),
+            frequencia=Tratamento.Frequencia.SEMANAL,
+            ativo=ativo,
+        )
+
+    def acessar_lista(self, params=None):
+        return self.client.get(
+            reverse("listarPacientes"),
+            params or {},
+        )
+
+    def test_lista_apresenta_apenas_pacientes_do_profissional(self):
+        response = self.acessar_lista()
+
+        self.assertEqual(response.status_code, 200)
+
+        pacientes = list(response.context["pagina"].object_list)
+
+        self.assertEqual(
+            {p.pk for p in pacientes},
+            {self.paciente_ana.pk, self.paciente_ana2.pk},
+        )
+
+        self.assertNotContains(response, "Maria Sigilosa")
+
+    def test_busca_parcial_sem_diferenciar_maiusculas(self):
+        response = self.acessar_lista({"q": "MARIA"})
+
+        pacientes = list(response.context["pagina"].object_list)
+
+        self.assertEqual(
+            [p.pk for p in pacientes],
+            [self.paciente_ana.pk],
+        )
+
+    def test_filtra_pacientes_com_tratamento_ativo(self):
+        self.criar_tratamento(self.paciente_ana, ativo=True)
+        self.criar_tratamento(self.paciente_ana2, ativo=False)
+
+        response = self.acessar_lista({
+            "tratamento_ativo": "true",
+        })
+
+        pacientes = list(response.context["pagina"].object_list)
+
+        self.assertEqual(
+            [p.pk for p in pacientes],
+            [self.paciente_ana.pk],
+        )
+
+    def test_filtra_pacientes_sem_tratamento_ativo(self):
+        self.criar_tratamento(self.paciente_ana, ativo=False)
+
+        response = self.acessar_lista({
+            "tratamento_ativo": "false",
+        })
+
+        pacientes = list(response.context["pagina"].object_list)
+
+        self.assertEqual(
+            {p.pk for p in pacientes},
+            {self.paciente_ana.pk, self.paciente_ana2.pk},
+        )
+
+    def test_paciente_com_varios_tratamentos_ativos_aparece_uma_vez(self):
+        self.criar_tratamento(self.paciente_ana, ativo=True)
+        self.criar_tratamento(self.paciente_ana, ativo=True)
+
+        response = self.acessar_lista({
+            "tratamento_ativo": "true",
+        })
+
+        pacientes = list(response.context["pagina"].object_list)
+
+        self.assertEqual(
+            [p.pk for p in pacientes],
+            [self.paciente_ana.pk],
+        )
+
+    def test_busca_sem_resultados_retorna_lista_vazia(self):
+        response = self.acessar_lista({
+            "q": "Paciente inexistente",
+        })
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.context["pagina"].paginator.count,
+            0,
+        )
+
+    def test_acesso_sem_login_redireciona(self):
+        self.client.logout()
+
+        response = self.acessar_lista()
+
+        self.assertRedirects(
+            response,
+            f"{reverse('login')}?next={reverse('listarPacientes')}",
+        )
+    def test_paginacao_e_ordenacao_deterministica(self):
+        
+        for i in range(12):
+            Paciente.objects.create(
+                profissional=self.ana,
+                nome=f"Paciente {i:02d}",
+                telefone=f"8798888{i:04d}",
+            )
+
+        primeira_pagina = self.acessar_lista({"page": 1})
+        segunda_pagina = self.acessar_lista({"page": 2})
+
+        self.assertEqual(primeira_pagina.status_code, 200)
+        self.assertEqual(segunda_pagina.status_code, 200)
+
+        self.assertEqual(primeira_pagina.context["pagina"].number, 1)
+        self.assertEqual(segunda_pagina.context["pagina"].number, 2)
+
+        self.assertEqual(
+            primeira_pagina.context["pagina"].paginator.per_page,
+            10,
+        )
+
+        nomes = [
+            paciente.nome
+            for paciente in primeira_pagina.context["pagina"].object_list
+        ]
+
+        self.assertEqual(nomes, sorted(nomes))

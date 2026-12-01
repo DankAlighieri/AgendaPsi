@@ -47,7 +47,15 @@ class Paciente(models.Model):
     class Meta:
         constraints = [
             models.CheckConstraint(
-                condition=~models.Q(telefone=""), name="paciente_telefone_preenchido"
+                condition=~models.Q(telefone=""),
+                name="paciente_telefone_preenchido"
+            ),
+        ]
+
+        indexes = [
+            models.Index(
+                fields=["profissional", "nome"],
+                name="pac_prof_nome_idx",
             ),
         ]
 

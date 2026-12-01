@@ -2,17 +2,19 @@ from datetime import timedelta
 from uuid import uuid4
 from django.http import HttpResponseBadRequest
 from .forms import ConsultaForm, HorarioIndividualForm, HorariosLoteForm, LoginForm, ProfissionalFormCadastro, PacienteFormCadastro, ProfissionalFormUpdate,TratamentoFormCadastro,PacienteFormUpdate, GestaoObjetivosForm, StatusObjetivoForm
-from .models import Consulta, Tratamento
+from .models import Consulta, Tratamento, Paciente
 from .services import agendar_consulta, criar_horario_individual, criar_horarios_lote, horarios_futuros, intervalo_semana, agrupar_por_dia, ChaveIdempotenciaReutilizada, ConflitoAgendamento, agendar_consulta, agendamento_ja_processado
 from .decorators import profissional_required
 from django.core.exceptions import ValidationError
-from django.db.models import F, ValidationError
+from django.db.models import F
 from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib import messages
 from django.contrib.auth import authenticate, login, logout
 from django.utils.http import url_has_allowed_host_and_scheme
 from django.urls import reverse
 from django.views.decorators.http import require_POST
+from django.core.paginator import Paginator
+from django.db.models import Exists, OuterRef
 
 def _renderizar_agenda(req):
     profissional = req.profissional
@@ -233,6 +235,7 @@ def cadastroPaciente(req):
             "link_texto": "Voltar à agenda",
             "texto_botao": "Salvar",
         })
+
 @profissional_required
 def pacienteUpdate(req,paciente_id):
 
@@ -253,6 +256,45 @@ def pacienteUpdate(req,paciente_id):
             form.add_error(None, exc)
 
     return render(req, "cadastro.html", {"form": form})
+
+@profissional_required
+def listarPacientes(req):
+    pacientes = Paciente.objects.filter(
+        profissional=req.profissional
+    )
+
+    busca = req.GET.get("q", "").strip()
+
+    if busca:
+        pacientes = pacientes.filter(nome__icontains=busca)
+
+    pacientes = pacientes.annotate(
+        tem_tratamento_ativo=Exists(
+            Tratamento.objects.filter(
+                paciente_id=OuterRef("pk"),
+                ativo=True,
+            )
+        )
+    )
+
+    tratamento_ativo = req.GET.get("tratamento_ativo", "")
+
+    if tratamento_ativo == "true":
+        pacientes = pacientes.filter(tem_tratamento_ativo=True)
+
+    elif tratamento_ativo == "false":
+        pacientes = pacientes.filter(tem_tratamento_ativo=False)
+
+    pacientes = pacientes.order_by("nome", "pk")
+
+    paginator = Paginator(pacientes, 10)
+    pagina = paginator.get_page(req.GET.get("page"))
+
+    return render(req, "lista_pacientes.html", {
+        "pagina": pagina,
+        "busca": busca,
+        "tratamento_ativo": tratamento_ativo,
+    })
 
 @profissional_required
 def agenda_profissional(req):
