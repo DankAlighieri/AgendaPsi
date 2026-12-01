@@ -1,0 +1,22 @@
+{% extends "cadastro.html" %}
+
+{% block alertas %}{% endblock %}
+
+{% block formulario %}
+
+    {% for message in messages %}
+        <p class="aviso" role="status">{{ message }}</p>
+    {% endfor %}
+
+    <form method="POST">
+        {% csrf_token %}
+        {{ form }}
+        <button type="submit">{{ texto_botao }}</button>
+    </form>
+
+    <form method="POST" action="{% url 'reenviarCodigo' %}">
+        {% csrf_token %}
+        <button type="submit" class="secundario">Reenviar código</button>
+    </form>
+
+{% endblock %}
