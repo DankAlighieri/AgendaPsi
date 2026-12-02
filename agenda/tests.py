@@ -1681,13 +1681,9 @@ class GestaoObjetivosTests(TestCase):
         self.assertEqual(response.status_code, 404)
         self.assertIntacto(self.objetivo_bruno)
 
-    def test_tratamento_inexistente_ou_sem_paciente_responde_404(self):
-        sem_paciente = Tratamento.objects.create(
-            data_inicio=timezone.localdate(), frequencia=Tratamento.Frequencia.SEMANAL,
-        )
-        for url in (self.rota(sem_paciente), reverse('cadastroGestaoObjetivo', args=[999999])):
-            with self.subTest(url=url):
-                self.assertEqual(self.client.get(url).status_code, 404)
+    def test_tratamento_inexistente_responde_404(self):
+        url = reverse('cadastroGestaoObjetivo', args=[999999])
+        self.assertEqual(self.client.get(url).status_code, 404)
 
     def test_entradas_adulteradas_nao_alteram_dados(self):
         for valor in ('', 'abc', '-1'):

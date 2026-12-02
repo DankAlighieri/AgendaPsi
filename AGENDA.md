@@ -35,6 +35,36 @@ Os demais comandos `python` deste documento usam o mesmo interpretador do
 3. Em **Cadastrar nova consulta**, selecione o paciente e um horário livre.
 4. A página inicial e `/agenda/` mostram os horários livres e ocupados.
 
+## Banco de dados
+
+O projeto usa PostgreSQL (requisito RO06). A conexão vem da variável
+`DATABASE_URL`, no formato
+`postgresql://usuario:senha@host:porta/banco?sslmode=require`. Sem ela, o Django
+cai para um `db.sqlite3` local, apenas para quem não tem o PostgreSQL à mão: os
+testes de concorrência (`AgendamentoConcorrenteTests` e
+`RemarcacaoConcorrenteTests`) só rodam no PostgreSQL.
+
+Banco local com Docker (o Docker Desktop precisa estar aberto):
+
+```powershell
+docker compose up -d db
+$env:DATABASE_URL = "postgresql://agendapsi:agendapsi_dev@127.0.0.1:5432/agendapsi"
+.\venv\Scripts\python.exe manage.py migrate
+```
+
+Rodar os testes no PostgreSQL (com `DATABASE_URL` definida na sessão):
+
+```powershell
+.\venv\Scripts\python.exe manage.py test agenda
+```
+
+A VM do Vagrant continua em SQLite, pois o `scripts/bootstrap.sh` não configura
+o PostgreSQL. No Render, defina `DATABASE_URL` (URL interna do banco) no
+serviço web.
+
+Para recriar dados fictícios em um banco novo:
+`manage.py popular_banco --senha "defina-uma-senha"`.
+
 ## Confirmação de e-mail no cadastro
 
 Enviar o formulário de cadastro não cria a conta. Os dados ficam em
