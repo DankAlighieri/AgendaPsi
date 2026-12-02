@@ -206,8 +206,6 @@ class Tratamento(models.Model):
     paciente = models.ForeignKey(
         Paciente,
         on_delete=models.PROTECT,
-        null = True, # temporario, mudar quando mudar pra postgres
-        blank = True,
         related_name='tratamentos'
     )
 
