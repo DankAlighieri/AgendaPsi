@@ -1,0 +1,115 @@
+{% extends "base_agenda.html" %}
+
+{% block title %}Ficha de {{ paciente.nome }} | AgendaPsi{% endblock %}
+
+{% block content %}
+<h1>Ficha do paciente: {{ paciente.nome }}</h1>
+
+<section>
+    <h2>Dados cadastrais</h2>
+    <p><strong>CPF:</strong> {{ paciente.cpf|default:"Não informado" }}</p>
+    <p><strong>Data de nascimento:</strong> {{ paciente.data_nascimento|date:"d/m/Y"|default:"Não informada" }}</p>
+    <p><strong>Telefone:</strong> {{ paciente.telefone }}</p>
+    <p><strong>E-mail:</strong> {{ paciente.email|default:"Não informado" }}</p>
+    <p><strong>Situação:</strong> {{ paciente.get_status_display }}</p>
+</section>
+
+<section>
+    <h2>Tratamentos</h2>
+    {% if tratamentos_pagina.object_list %}
+        {% for tratamento in tratamentos_pagina %}
+            <article>
+                <h3>
+                    {{ tratamento.get_frequencia_display }}
+                    — {{ tratamento.data_inicio|date:"d/m/Y" }}
+                    {% if tratamento.ativo %}(ativo){% else %}(encerrado){% endif %}
+                </h3>
+                {% if tratamento.data_fim_prevista %}
+                    <p><strong>Fim previsto:</strong> {{ tratamento.data_fim_prevista|date:"d/m/Y" }}</p>
+                {% endif %}
+                <p><strong>Objetivo geral:</strong> {{ tratamento.objetivo|default:"Não informado" }}</p>
+
+                <h4>Objetivos terapêuticos</h4>
+                {% with objetivos=tratamento.objetivos.all %}
+                    {% if objetivos %}
+                        <ul>
+                            {% for objetivo in objetivos %}
+                                <li>{{ objetivo.descricao }} — {{ objetivo.get_status_display }}</li>
+                            {% endfor %}
+                        </ul>
+                    {% else %}
+                        <p>Nenhum objetivo terapêutico cadastrado.</p>
+                    {% endif %}
+                {% endwith %}
+            </article>
+        {% endfor %}
+
+        {% if tratamentos_pagina.has_other_pages %}
+            {% if tratamentos_pagina.has_previous %}
+                <a href="?tratamentos_page={{ tratamentos_pagina.previous_page_number }}&consultas_page={{ consultas_pagina.number }}">← Tratamentos anteriores</a>
+            {% endif %}
+            <span>Página {{ tratamentos_pagina.number }} de {{ tratamentos_pagina.paginator.num_pages }}</span>
+            {% if tratamentos_pagina.has_next %}
+                <a href="?tratamentos_page={{ tratamentos_pagina.next_page_number }}&consultas_page={{ consultas_pagina.number }}">Próximos tratamentos →</a>
+            {% endif %}
+        {% endif %}
+    {% else %}
+        <p>Nenhum tratamento cadastrado.</p>
+    {% endif %}
+</section>
+
+<section>
+    <h2>Histórico de consultas</h2>
+    {% if consultas_pagina.object_list %}
+        {% for consulta in consultas_pagina %}
+            <article>
+                <h3>{{ consulta.data_hora|date:"d/m/Y H:i" }} — {{ consulta.get_status_display }}</h3>
+
+                <h4>Atividades</h4>
+                {% with atividades=consulta.atividades.all %}
+                    {% if atividades %}
+                        <ul>
+                            {% for atividade in atividades %}
+                                <li>{{ atividade.atividade }}</li>
+                            {% endfor %}
+                        </ul>
+                    {% else %}
+                        <p>Nenhuma atividade registrada.</p>
+                    {% endif %}
+                {% endwith %}
+
+                <h4>Observações</h4>
+                {% with observacoes=consulta.observacoes.all %}
+                    {% if observacoes %}
+                        <ul>
+                            {% for observacao in observacoes %}
+                                <li>
+                                    <strong>{{ observacao.get_tipo_display }}:</strong>
+                                    {{ observacao.observacao }}
+                                    <small>({{ observacao.data_registro|date:"d/m/Y H:i" }})</small>
+                                </li>
+                            {% endfor %}
+                        </ul>
+                    {% else %}
+                        <p>Nenhuma observação registrada.</p>
+                    {% endif %}
+                {% endwith %}
+            </article>
+        {% endfor %}
+
+        {% if consultas_pagina.has_other_pages %}
+            {% if consultas_pagina.has_previous %}
+                <a href="?consultas_page={{ consultas_pagina.previous_page_number }}&tratamentos_page={{ tratamentos_pagina.number }}">← Consultas anteriores</a>
+            {% endif %}
+            <span>Página {{ consultas_pagina.number }} de {{ consultas_pagina.paginator.num_pages }}</span>
+            {% if consultas_pagina.has_next %}
+                <a href="?consultas_page={{ consultas_pagina.next_page_number }}&tratamentos_page={{ tratamentos_pagina.number }}">Próximas consultas →</a>
+            {% endif %}
+        {% endif %}
+    {% else %}
+        <p>Nenhuma consulta registrada.</p>
+    {% endif %}
+</section>
+
+<p><a href="{% url 'listarPacientes' %}">Voltar à lista de pacientes</a></p>
+{% endblock %}

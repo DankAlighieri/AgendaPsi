@@ -11,7 +11,7 @@ from django.apps import apps as django_apps
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.core.management import call_command
-from django.db import IntegrityError, connection, transaction
+from django.db import DatabaseError, IntegrityError, connection, transaction
 from django.forms.models import modelform_factory
 from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature,Client
 from django.urls import reverse
@@ -26,6 +26,7 @@ from .forms import (
     TratamentoFormCadastro,
 )
 from .models import (
+    AcessoFichaPaciente,
     Agenda,
     Consulta,
     OutboxEvent,
@@ -3064,3 +3065,130 @@ class ExclusaoPacienteTests(TestCase):
                 profissional=self.ana, paciente=self.paciente, horario=horario,
             )
         self.assertFalse(Consulta.objects.exists())
+
+
+class ConsultaFichaPacienteViewTests(TestCase):
+    def setUp(self):
+        self.ana = criar_profissional('ana', '111111')
+        self.alheio = criar_profissional('beto', '222222')
+        self.paciente = Paciente.objects.create(
+            profissional=self.ana,
+            nome='Paciente Ficha',
+            cpf='52998224725',
+            telefone='87999990000',
+            email='ficha@example.com',
+            data_nascimento=datetime_.date(2000, 5, 10),
+        )
+        self.outro_paciente = Paciente.objects.create(
+            profissional=self.alheio,
+            nome='Paciente Secreto',
+            telefone='87999990001',
+        )
+        self.client.force_login(self.ana.user)
+        self.url = reverse('fichaPaciente', args=[self.paciente.pk])
+
+    def criar_consulta(self, dias=0):
+        return Consulta.objects.create(
+            paciente=self.paciente,
+            data_hora=timezone.now() + timedelta(days=dias),
+            status=Consulta.Status.REALIZADA,
+        )
+
+    def test_exige_login(self):
+        self.client.logout()
+        response = self.client.get(self.url)
+        self.assertRedirects(
+            response,
+            f"{reverse('login')}?next={self.url}",
+        )
+        self.assertFalse(AcessoFichaPaciente.objects.exists())
+
+    def test_paciente_alheio_responde_404_sem_criar_auditoria(self):
+        response = self.client.get(
+            reverse('fichaPaciente', args=[self.outro_paciente.pk])
+        )
+        self.assertEqual(response.status_code, 404)
+        self.assertFalse(AcessoFichaPaciente.objects.exists())
+
+    def test_ficha_vazia_exibe_dados_e_cria_auditoria(self):
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, 'ficha_paciente.html')
+        self.assertContains(response, 'Paciente Ficha')
+        self.assertContains(response, 'Nenhum tratamento cadastrado.')
+        self.assertContains(response, 'Nenhuma consulta registrada.')
+
+        acesso = AcessoFichaPaciente.objects.get()
+        self.assertEqual(acesso.profissional_id, self.ana.pk)
+        self.assertEqual(acesso.paciente_id, self.paciente.pk)
+        self.assertIsNotNone(acesso.acessado_em)
+
+    def test_ficha_reune_consultas_tratamentos_observacoes_e_objetivos(self):
+        consulta = self.criar_consulta()
+        Atividade.objects.create(
+            consulta=consulta,
+            atividade='Respiração consciente',
+        )
+        ObservacaoConsulta.objects.create(
+            consulta=consulta,
+            tipo=ObservacaoConsulta.Tipo.EVOLUCAO,
+            observacao='Paciente apresentou melhora.',
+        )
+        tratamento = Tratamento.objects.create(
+            paciente=self.paciente,
+            data_inicio=datetime_.date(2026, 1, 1),
+            frequencia=Tratamento.Frequencia.SEMANAL,
+            objetivo='Reduzir ansiedade',
+            ativo=True,
+        )
+        ObjetivoTerapeutico.objects.create(
+            tratamento=tratamento,
+            descricao='Dormir melhor',
+            status=ObjetivoTerapeutico.Status.ANDAMENTO,
+        )
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'Respiração consciente')
+        self.assertContains(response, 'Paciente apresentou melhora.')
+        self.assertContains(response, 'Reduzir ansiedade')
+        self.assertContains(response, 'Dormir melhor')
+        self.assertEqual(AcessoFichaPaciente.objects.count(), 1)
+
+    def test_historicos_longos_sao_paginados(self):
+        for indice in range(12):
+            self.criar_consulta(dias=indice)
+            Tratamento.objects.create(
+                paciente=self.paciente,
+                data_inicio=datetime_.date(2026, 1, 1) + timedelta(days=indice),
+                frequencia=Tratamento.Frequencia.SEMANAL,
+            )
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.context['consultas_pagina'].paginator.count,
+            12,
+        )
+        self.assertEqual(
+            response.context['tratamentos_pagina'].paginator.count,
+            12,
+        )
+        self.assertTrue(response.context['consultas_pagina'].has_next())
+        self.assertTrue(response.context['tratamentos_pagina'].has_next())
+
+    def test_falha_na_auditoria_impede_exibir_conteudo_clinico(self):
+        self.criar_consulta()
+
+        with patch(
+            'agenda.models.AcessoFichaPaciente.objects.create',
+            side_effect=DatabaseError('falha de auditoria'),
+        ):
+            response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 503)
+        self.assertNotContains(response, 'Paciente Ficha', status_code=503)
+        self.assertTemplateNotUsed(response, 'ficha_paciente.html')
