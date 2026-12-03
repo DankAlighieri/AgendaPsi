@@ -17,6 +17,11 @@ urlpatterns = [
     path('agenda/horarios/', views.gerenciar_horarios,name='gerenciarHorarios'),
     path('cadastroPaciente', views.cadastroPaciente, name='cadastroPaciente'),
     path('pacientes/', views.listarPacientes, name='listarPacientes'),
+    path(
+        'pacientes/<int:paciente_id>/ficha/',
+        views.ficha_paciente,
+        name='fichaPaciente',
+    ),
     path('tratamentos/novo/', views.cadastroTratamento, name='cadastroTratamento'),
     path('tratamentos/<int:tratamento_id>/objetivos/', views.cadastroGestaoObjetivo, name='cadastroGestaoObjetivo'),
     path('updatePerfil', views.updatePerfilProfissional, name='updatePerfilProfissional'),

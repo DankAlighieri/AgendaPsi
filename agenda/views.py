@@ -1,8 +1,10 @@
 from datetime import date, timedelta
 from uuid import uuid4
-from django.http import HttpResponseBadRequest
+import logging
+from django.db import DatabaseError
+from django.http import HttpResponse, HttpResponseBadRequest
 from .forms import ConsultaForm, HorarioIndividualForm, HorariosLoteForm, LoginForm, ProfissionalFormCadastro, PacienteFormCadastro, ProfissionalFormUpdate,TratamentoFormCadastro,PacienteFormUpdate, GestaoObjetivosForm, StatusObjetivoForm, RemarcacaoForm
-from .models import Consulta, Tratamento, Paciente
+from .models import AcessoFichaPaciente, Consulta, Tratamento, Paciente
 from .services import agendar_consulta, criar_horario_individual, criar_horarios_lote, horarios_futuros, intervalo_semana, agrupar_por_dia, ChaveIdempotenciaReutilizada, ConflitoAgendamento, agendar_consulta, agendamento_ja_processado, remarcar_consulta, ConsultaDesatualizada, cancelar_consulta
 from .services import PacienteComRegistrosClinicos, excluir_paciente, inativar_paciente, registros_clinicos
 from .cadastro import CadastroIndisponivel, CodigoInvalido, ErroDeCadastro, FalhaNoEnvio, LimiteDeEnvio, buscar_pendente, confirmar_cadastro, iniciar_cadastro, reenviar_codigo
@@ -21,6 +23,7 @@ from django.utils import timezone
 from django.db.models import Exists, OuterRef
 
 SESSAO_CADASTRO = "cadastro_pendente"
+logger = logging.getLogger(__name__)
 
 def _renderizar_agenda(req):
     profissional = req.profissional
@@ -356,6 +359,57 @@ def listarPacientes(req):
         "pagina": pagina,
         "busca": busca,
         "tratamento_ativo": tratamento_ativo,
+    })
+
+@profissional_required
+def ficha_paciente(req, paciente_id):
+    paciente = get_object_or_404(
+        Paciente.objects.select_related("profissional"),
+        pk=paciente_id,
+        profissional=req.profissional,
+    )
+
+    try:
+        AcessoFichaPaciente.objects.create(
+            profissional_id=req.profissional.pk,
+            paciente_id=paciente.pk,
+        )
+    except DatabaseError:
+        logger.exception(
+            "Falha ao registrar acesso à ficha do paciente %s "
+            "pelo profissional %s",
+            paciente.pk,
+            req.profissional.pk,
+        )
+        return HttpResponse(
+            "Não foi possível registrar o acesso à ficha.",
+            status=503,
+            content_type="text/plain",
+        )
+
+    consultas = (
+        Consulta.objects.filter(paciente=paciente)
+        .select_related("agenda")
+        .prefetch_related("atividades", "observacoes")
+        .order_by("-data_hora", "-pk")
+    )
+    consultas_pagina = Paginator(consultas, 10).get_page(
+        req.GET.get("consultas_page")
+    )
+
+    tratamentos = (
+        Tratamento.objects.filter(paciente=paciente)
+        .prefetch_related("objetivos")
+        .order_by("-ativo", "-data_inicio", "-pk")
+    )
+    tratamentos_pagina = Paginator(tratamentos, 10).get_page(
+        req.GET.get("tratamentos_page")
+    )
+
+    return render(req, "ficha_paciente.html", {
+        "paciente": paciente,
+        "consultas_pagina": consultas_pagina,
+        "tratamentos_pagina": tratamentos_pagina,
     })
 
 @profissional_required
