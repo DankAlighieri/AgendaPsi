@@ -383,3 +383,20 @@ class RequisicaoIdempotente(models.Model):
                 name='requisicao_idempotente_unica',
             ),
         ]
+
+
+class AcessoFichaPaciente(models.Model):
+   
+
+    profissional_id = models.PositiveBigIntegerField()
+    paciente_id = models.PositiveBigIntegerField()
+    acessado_em = models.DateTimeField(default=timezone.now, editable=False)
+
+    class Meta:
+        ordering = ['-acessado_em', '-pk']
+
+    def __str__(self):
+        return (
+            f'Acesso do profissional {self.profissional_id} '
+            f'à ficha do paciente {self.paciente_id} em {self.acessado_em}'
+        )
