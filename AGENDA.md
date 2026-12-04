@@ -48,7 +48,7 @@ Banco local com Docker (o Docker Desktop precisa estar aberto):
 
 ```powershell
 docker compose up -d db
-$env:DATABASE_URL = "postgresql://agendapsi:agendapsi_dev@127.0.0.1:5432/agendapsi"
+$env:DATABASE_URL = "postgresql://agendapsi:agendapsi_dev@127.0.0.1:5433/agendapsi"
 .\venv\Scripts\python.exe manage.py migrate
 ```
 
@@ -171,6 +171,35 @@ fica em `agenda.services.inativar_paciente`:
 - consultas de paciente inativo não podem ser remarcadas;
 - a reativação é feita pelo Admin e não restaura as consultas canceladas;
 - inativar pelo Admin não cancela consultas.
+
+## Tratamentos
+
+Na ficha do paciente, cada tratamento ativo oferece **Editar**, **Encerrar** e
+**Objetivos**. As regras ficam em `agenda/services.py`:
+
+- a edição (`/tratamentos/<id>/editar/`) muda data de início, fim previsto,
+  frequência e objetivo geral; o paciente não muda;
+- o encerramento (`POST /tratamentos/<id>/encerrar/`) pede confirmação, nada
+  apaga e não tem reativação; repeti-lo não gera erro;
+- tratamento encerrado e seus objetivos são somente leitura; envios são
+  recusados com `409`;
+- `Tratamento.versao` aumenta a cada alteração; um formulário aberto com a
+  versão antiga é recusado com `409`;
+- paciente inativo pode ter o tratamento editado ou encerrado, e inativar o
+  paciente não encerra tratamentos;
+- no Admin, `ativo` não pode ser alterado em tratamento encerrado, nem seus
+  objetivos. Os demais campos do tratamento seguem editáveis.
+
+### Auditoria
+
+Edição e encerramento criam um `RegistroAuditoria` na mesma transação, com
+profissional, tratamento, ação, nomes dos campos alterados, horário UTC e
+`correlation_id`, sem valores. Se a gravação falhar, nada é alterado e a resposta
+é `503`. A trilha não pode ser alterada nem apagada pela aplicação; no
+PostgreSQL, um gatilho também barra `UPDATE` e `DELETE`.
+
+Alterações pelo Admin, criação de tratamento, objetivos e leituras destas telas
+ainda não entram nessa trilha.
 
 ## Horários
 

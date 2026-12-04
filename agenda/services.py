@@ -2,15 +2,16 @@ from datetime import date, datetime, timezone as datetime_timezone
 from hashlib import sha256
 from itertools import groupby
 from zoneinfo import ZoneInfo
-from django.db import IntegrityError, transaction
+from django.db import DatabaseError, IntegrityError, transaction
 from django.db.models import Exists, F, OuterRef, ProtectedError, Subquery
 from django.core.exceptions import ValidationError
 from django.utils import timezone
 from datetime import time, timedelta
 from uuid import NAMESPACE_URL, uuid5
 from .models import (
-    Agenda, Atividade, Consulta, LoteAgenda, ObservacaoConsulta, OutboxEvent,
-    Paciente, RequisicaoIdempotente, Tratamento,
+    Agenda, Atividade, Consulta, LoteAgenda, ObjetivoTerapeutico,
+    ObservacaoConsulta, OutboxEvent, Paciente, RegistroAuditoria,
+    RequisicaoIdempotente, Tratamento,
 )
 
 
@@ -707,3 +708,131 @@ def inativar_paciente(*, profissional, paciente_id):
 
     except Paciente.DoesNotExist as exc:
         raise ValidationError('Paciente indisponível para este psicólogo.') from exc
+
+
+CAMPOS_EDITAVEIS_TRATAMENTO = (
+    'data_inicio', 'data_fim_prevista', 'frequencia', 'objetivo',
+)
+
+
+class TratamentoEncerrado(ValidationError):
+    """Tratamento encerrado e seus objetivos são somente leitura."""
+
+    def __init__(self):
+        super().__init__('Este tratamento está encerrado e é somente leitura.')
+
+
+class TratamentoDesatualizado(ValidationError):
+    """A versão enviada não é mais a atual."""
+
+    def __init__(self):
+        super().__init__(
+            'O tratamento foi alterado em outro acesso. '
+            'Confira os dados atuais e tente novamente.'
+        )
+
+
+class FalhaNaAuditoria(Exception):
+    """A trilha não pôde ser gravada: a alteração é desfeita (fail closed)."""
+
+
+def _bloquear_tratamento(profissional, tratamento_id):
+    """Bloqueia só o tratamento, resolvido no escopo do profissional.
+
+    Edição, encerramento e escrita de objetivos disputam esta mesma linha.
+    """
+    return Tratamento.objects.select_for_update(of=('self',)).get(
+        pk=tratamento_id, paciente__profissional=profissional
+    )
+
+
+def _auditar_tratamento(profissional, tratamento, acao, campos, correlation_id):
+    try:
+        RegistroAuditoria.objects.create(
+            profissional_id=profissional.pk,
+            entidade='tratamento',
+            registro_id=tratamento.pk,
+            acao=acao,
+            campos=campos,
+            correlation_id=correlation_id,
+        )
+    except DatabaseError as exc:
+        raise FalhaNaAuditoria from exc
+
+
+def _normalizado(valor):
+    # O navegador envia CRLF no textarea.
+    return valor.replace('\r\n', '\n') if isinstance(valor, str) else valor
+
+
+@transaction.atomic
+def atualizar_tratamento(*, profissional, tratamento_id, versao, dados, correlation_id):
+    """Grava os campos editáveis; devolve os nomes dos que mudaram.
+
+    `dados` já deve ter sido validado pelo formulário.
+    """
+    tratamento = _bloquear_tratamento(profissional, tratamento_id)
+    if not tratamento.ativo:
+        raise TratamentoEncerrado
+    if tratamento.versao != versao:
+        raise TratamentoDesatualizado
+
+    alterados = [
+        campo for campo in CAMPOS_EDITAVEIS_TRATAMENTO
+        if _normalizado(getattr(tratamento, campo)) != _normalizado(dados[campo])
+    ]
+    if not alterados: # nao altera versão nem audita
+        return alterados
+
+    for campo in alterados:
+        setattr(tratamento, campo, dados[campo])
+    tratamento.versao += 1
+    tratamento.save(update_fields=[*alterados, 'versao'])
+    _auditar_tratamento(
+        profissional, tratamento, RegistroAuditoria.Acao.EDICAO,
+        alterados, correlation_id,
+    )
+    return alterados
+
+
+@transaction.atomic
+def encerrar_tratamento(*, profissional, tratamento_id, versao, correlation_id):
+    """Encerra sem apagar nada. Devolve False se já estava encerrado."""
+    tratamento = _bloquear_tratamento(profissional, tratamento_id)
+    if not tratamento.ativo:
+        return False
+    if tratamento.versao != versao:
+        raise TratamentoDesatualizado
+
+    tratamento.ativo = False
+    tratamento.versao += 1
+    tratamento.save(update_fields=['ativo', 'versao'])
+    _auditar_tratamento(
+        profissional, tratamento, RegistroAuditoria.Acao.ENCERRAMENTO,
+        ['ativo'], correlation_id,
+    )
+    return True
+
+
+def _bloquear_tratamento_ativo(profissional, tratamento_id):
+    tratamento = _bloquear_tratamento(profissional, tratamento_id)
+    if not tratamento.ativo:
+        raise TratamentoEncerrado
+    return tratamento
+
+
+@transaction.atomic
+def cadastrar_objetivo(*, profissional, tratamento_id, descricao):
+    tratamento = _bloquear_tratamento_ativo(profissional, tratamento_id)
+    return ObjetivoTerapeutico.objects.create(
+        tratamento=tratamento, descricao=descricao
+    )
+
+
+@transaction.atomic
+def atualizar_status_objetivo(*, profissional, tratamento_id, objetivo_id, status, versao):
+    """Devolve False se o objetivo mudou desde a versão informada."""
+    tratamento = _bloquear_tratamento_ativo(profissional, tratamento_id)
+    return bool(tratamento.objetivos.filter(pk=objetivo_id, versao=versao).update(
+        status=status, versao=F('versao') + 1,
+    ))

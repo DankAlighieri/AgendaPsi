@@ -23,6 +23,16 @@ urlpatterns = [
         name='fichaPaciente',
     ),
     path('tratamentos/novo/', views.cadastroTratamento, name='cadastroTratamento'),
+    path(
+        'tratamentos/<int:tratamento_id>/editar/',
+        views.edicao_tratamento,
+        name='edicaoTratamento',
+    ),
+    path(
+        'tratamentos/<int:tratamento_id>/encerrar/',
+        views.encerramento_tratamento,
+        name='encerramentoTratamento',
+    ),
     path('tratamentos/<int:tratamento_id>/objetivos/', views.cadastroGestaoObjetivo, name='cadastroGestaoObjetivo'),
     path('updatePerfil', views.updatePerfilProfissional, name='updatePerfilProfissional'),
     path('pacientes/<int:paciente_id>/editar/', views.pacienteUpdate, name='pacienteUpdate'),
