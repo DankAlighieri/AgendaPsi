@@ -238,6 +238,11 @@ qualquer dia e hora futuros, um a um ou em lote semanal (até 52 semanas):
 - um horário já cadastrado manualmente ou por lote é conflito;
 - o lote é tudo ou nada e lista as datas em conflito;
 - reenviar o mesmo lote não duplica horários.
+- horários livres podem ser removidos; a operação é restrita ao profissional
+  autenticado e não remove horários vinculados a consultas;
+- a remoção fica em uma página própria, **Remover horário na agenda**;
+- horários removidos são suprimidos da grade automática. Se cadastrados
+  novamente pelo profissional, a supressão é liberada.
 
 O sistema não registra a duração de cada horário e só impede dois inícios iguais.
 Horários manuais próximos (por exemplo, 8h e 8h30) podem se sobrepor.
@@ -249,7 +254,9 @@ consulta ativa. A consulta salva referencia o horário da agenda. A ocupação �
 calculada a partir das consultas, sem campo booleano separado. Uma restrição no
 banco impede duas consultas não canceladas no mesmo horário. Consultas antigas,
 sem vínculo com `Agenda`, também bloqueiam seu horário. Cancelar uma consulta
-pelo Admin libera o horário, desde que não exista outra consulta ativa nele.
+pelo fluxo do profissional mantém `data_hora` no histórico e libera o vínculo
+com `Agenda`. O horário pode então ser removido, desde que nenhuma outra
+consulta ainda esteja vinculada.
 
 Os horários usam `America/Sao_Paulo`.
 
@@ -278,7 +285,8 @@ Na tabela **Consultas** da agenda, **Cancelar** pede confirmação e envia um
 
 - só consultas agendadas são canceladas; repetir o cancelamento não gera erro;
 - a consulta nunca é apagada: o status muda para `CANCELADA`, `versao` aumenta e
-  o horário fica livre, na mesma transação;
+  o horário fica livre, na mesma transação; `data_hora` é preservada e `agenda`
+  fica sem vínculo;
 - os eventos pendentes da consulta passam a `ANULADO`;
 - se nenhum evento teve tentativa de envio, a criação e a exclusão se anulam. Nos
   demais casos, um `DELETE_EVENT` é gravado na outbox;

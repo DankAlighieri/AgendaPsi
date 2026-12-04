@@ -1,0 +1,45 @@
+{% extends 'base_agenda.html' %}
+{% block title %}Remover horário na agenda{% endblock %}
+{% block content %}
+<h1>Remover horário na agenda</h1>
+<p>
+    Horários vinculados a consultas não podem ser removidos. Cancele ou remarque
+    a consulta primeiro.
+</p>
+
+<div class="table-scroll">
+    <table>
+        <thead>
+            <tr>
+                <th>Data</th>
+                <th>Horário</th>
+                <th>Status</th>
+                <th>Ação</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for horario in horarios %}
+            <tr>
+                <td>{{ horario.data_hora|date:'d/m/Y' }}</td>
+                <td>{{ horario.data_hora|date:'H:i' }}</td>
+                <td>
+                    {% if horario.reservado %}Ocupado{% else %}Livre{% endif %}
+                </td>
+                <td>
+                    {% if horario.reservado %}
+                        Cancele ou remarque a consulta primeiro
+                    {% else %}
+                        <form method="post" action="{% url 'removerHorario' horario.pk %}">
+                            {% csrf_token %}
+                            <button class="perigo" type="submit">Remover</button>
+                        </form>
+                    {% endif %}
+                </td>
+            </tr>
+            {% empty %}
+            <tr><td colspan="4">Nenhum horário futuro cadastrado.</td></tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</div>
+{% endblock %}

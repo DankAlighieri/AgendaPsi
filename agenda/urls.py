@@ -14,6 +14,16 @@ urlpatterns = [
         views.cancelamento_consulta,
         name='cancelamentoConsulta',
     ),
+    path(
+        'agenda/horarios/remover/',
+        views.remover_horarios,
+        name='removerHorarios',
+    ),
+    path(
+        'agenda/horarios/<int:horario_id>/remover/',
+        views.remover_horario_view,
+        name='removerHorario',
+    ),
     path('agenda/horarios/', views.gerenciar_horarios,name='gerenciarHorarios'),
     path('cadastroPaciente', views.cadastroPaciente, name='cadastroPaciente'),
     path('pacientes/', views.listarPacientes, name='listarPacientes'),
