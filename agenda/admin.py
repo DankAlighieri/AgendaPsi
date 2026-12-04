@@ -101,6 +101,14 @@ class ObjetivoTerapeuticoInline(admin.TabularInline):
 class ProfissionalAdmin(admin.ModelAdmin):
     list_display = ('nome', 'email', 'telefone', 'crp')
     search_fields = ('nome', 'email', 'crp')
+    fieldsets = (
+        ('Identificação', {'fields': ('nome', 'crp')}),
+        ('Contato', {'fields': (('email', 'telefone'),)}),
+        ('Acesso', {
+            'fields': ('user',),
+            'description': 'Conta usada no login; o e-mail dela acompanha o do profissional.',
+        }),
+    )
     inlines = [PacienteInline]
 
 
@@ -109,6 +117,11 @@ class PacienteAdmin(admin.ModelAdmin):
     list_display = ('nome', 'profissional', 'telefone', 'email', 'status')
     list_filter = ('profissional', 'status')
     search_fields = ('nome', 'email')
+    fieldsets = (
+        (None, {'fields': ('profissional', 'status')}),
+        ('Dados pessoais', {'fields': ('nome', ('data_nascimento', 'cpf'))}),
+        ('Contato', {'fields': (('telefone', 'email'),)}),
+    )
     inlines = [ConsultaInline, TratamentoInline]
 
 
@@ -117,6 +130,21 @@ class ConsultaAdmin(admin.ModelAdmin):
     list_display = ('paciente', 'data_hora', 'status')
     list_filter = ('status', 'data_hora')
     search_fields = ('paciente__nome',)
+    fieldsets = (
+        (None, {'fields': ('paciente', 'status')}),
+        ('Horário', {'fields': ('data_hora', 'agenda')}),
+        ('Google Calendar', {
+            'fields': ('google_sync_status', 'google_event_id'),
+            'classes': ('collapse',),
+        }),
+        ('Controle', {
+            'fields': ('versao',),
+            'classes': ('collapse',),
+            'description': 'Gerenciada pelo sistema a cada remarcação ou cancelamento.',
+        }),
+    )
+    # A versão ordena os eventos da outbox; editá-la à mão quebraria a sincronização.
+    readonly_fields = ('versao',)
     inlines = [AtividadeInline, ObservacaoConsultaInline]
 
 
@@ -125,15 +153,21 @@ class AgendaAdmin(admin.ModelAdmin):
     list_display = ('profissional', 'data_hora', 'ocupado')
     list_filter = ('profissional', 'data_hora')
     search_fields = ('profissional__nome',)
+    fieldsets = (
+        ('Identidade', {'fields': ('profissional',)}),
+        ('Data', {'fields': ('data_hora',)}),
+        ('Situação', {'fields': ('ocupado', 'automatico')}),
+    )
 
     @admin.display(boolean=True, description='Ocupado')
     def ocupado(self, obj):
-        return obj.ocupado
+        return obj.ocupado if obj and obj.pk else False
 
     def get_readonly_fields(self, request, obj=None):
+        campos = ['ocupado', 'automatico']
         if obj and obj.consultas.exists():
-            return ('profissional', 'data_hora')
-        return ()
+            campos += ('profissional', 'data_hora')
+        return campos
 
 
 @admin.register(Tratamento)
@@ -147,6 +181,16 @@ class TratamentoAdmin(admin.ModelAdmin):
     )
     list_filter = ('frequencia', 'ativo')
     form = TratamentoAdminForm
+    fieldsets = (
+        (None, {'fields': ('paciente', 'ativo')}),
+        ('Período', {'fields': (('data_inicio', 'data_fim_prevista'), 'frequencia')}),
+        ('Objetivo', {'fields': ('objetivo',)}),
+        ('Controle', {
+            'fields': ('versao',),
+            'classes': ('collapse',),
+            'description': 'Gerenciada pelo sistema a cada edição ou encerramento.',
+        }),
+    )
     readonly_fields = ('versao',)
     inlines = [ObjetivoTerapeuticoInline]
 
