@@ -3,26 +3,22 @@ from uuid import uuid4
 import logging
 from django.db import DatabaseError
 from django.http import HttpResponse, HttpResponseBadRequest
-from .forms import ConsultaForm, HorarioIndividualForm, HorariosLoteForm, LoginForm, ProfissionalFormCadastro, PacienteFormCadastro, ProfissionalFormUpdate,TratamentoFormCadastro,PacienteFormUpdate, GestaoObjetivosForm, StatusObjetivoForm, RemarcacaoForm
+from .forms import ConsultaForm, HorarioIndividualForm, HorariosLoteForm, PacienteFormCadastro, TratamentoFormCadastro,PacienteFormUpdate, GestaoObjetivosForm, StatusObjetivoForm, RemarcacaoForm
 from .models import AcessoFichaPaciente, Consulta, Tratamento, Paciente
 from .services import agendar_consulta, criar_horario_individual, criar_horarios_lote, horarios_futuros, intervalo_semana, agrupar_por_dia, ChaveIdempotenciaReutilizada, ConflitoAgendamento, agendar_consulta, agendamento_ja_processado, remarcar_consulta, ConsultaDesatualizada, cancelar_consulta
 from .services import PacienteComRegistrosClinicos, excluir_paciente, inativar_paciente, registros_clinicos
-from .cadastro import CadastroIndisponivel, CodigoInvalido, ErroDeCadastro, FalhaNoEnvio, LimiteDeEnvio, buscar_pendente, confirmar_cadastro, iniciar_cadastro, reenviar_codigo
-from .forms import CodigoConfirmacaoForm, TratamentoFormEdicao, VersaoForm
+from .forms import TratamentoFormEdicao, VersaoForm
 from .services import FalhaNaAuditoria, TratamentoDesatualizado, TratamentoEncerrado, atualizar_status_objetivo, atualizar_tratamento, cadastrar_objetivo, encerrar_tratamento
 from .decorators import profissional_required
 from django.core.exceptions import ValidationError
 from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib import messages
-from django.contrib.auth import authenticate, login, logout
-from django.utils.http import url_has_allowed_host_and_scheme
 from django.urls import reverse
 from django.views.decorators.http import require_POST
 from django.core.paginator import Paginator
 from django.utils import timezone
 from django.db.models import Exists, OuterRef
 
-SESSAO_CADASTRO = "cadastro_pendente"
 logger = logging.getLogger(__name__)
 
 def _renderizar_agenda(req):
@@ -49,84 +45,6 @@ def _renderizar_agenda(req):
 @profissional_required
 def index(req):
     return _renderizar_agenda(req)
-
-def cadastroProfissional(req):
-    status = 200
-    if req.method == "POST":
-        form = ProfissionalFormCadastro(req.POST)
-        if form.is_valid():
-            dados = {
-                campo: form.cleaned_data[campo]
-                for campo in ("nome", "email", "telefone", "crp", "senha")
-            }
-            try:
-                cadastro = iniciar_cadastro(**dados)
-            except LimiteDeEnvio as exc:
-                form.add_error(None, exc)
-                status = 429
-            except FalhaNoEnvio as exc:
-                form.add_error(None, exc)
-                status = 503
-            else:
-                # Só este navegador pode confirmar este cadastro.
-                req.session[SESSAO_CADASTRO] = str(cadastro.pk)
-                messages.success(req, "Enviamos um código para o seu e-mail.")
-                return redirect("confirmarCadastro")
-    else:
-        form = ProfissionalFormCadastro()
-    return render(req, "cadastro.html", {
-        "form": form,
-        "titulo": "Cadastro do profissional",
-        "subtitulo": "Preencha seus dados.",
-        "link_url": reverse("index"),
-        "link_texto": "Voltar à agenda",
-        "texto_botao": "Cadastrar",
-        }, status=status)
-
-def confirmarCadastro(req):
-    cadastro = buscar_pendente(req.session.get(SESSAO_CADASTRO))
-    if cadastro is None:
-        req.session.pop(SESSAO_CADASTRO, None)
-        messages.info(req, "Preencha os dados para receber um código.")
-        return redirect("cadastroProfissional")
-
-    form = CodigoConfirmacaoForm(req.POST if req.method == "POST" else None)
-
-    if req.method == "POST" and form.is_valid():
-        try:
-            confirmar_cadastro(cadastro.pk, form.cleaned_data["codigo"])
-        except CodigoInvalido as exc:
-            form.add_error("codigo", exc)
-        except CadastroIndisponivel as exc:
-            req.session.pop(SESSAO_CADASTRO, None)
-            messages.error(req, exc.messages[0])
-            return redirect("cadastroProfissional")
-        else:
-            req.session.pop(SESSAO_CADASTRO, None)
-            messages.success(req, "Cadastro efetuado com sucesso!")
-            return redirect("login")
-
-    return render(req, "confirmar_email.html", {
-        "form": form,
-        "titulo": "Confirme seu e-mail",
-        "subtitulo": f"Digite o código enviado para {cadastro.email}.",
-        "link_url": reverse("cadastroProfissional"),
-        "link_texto": "Corrigir meus dados",
-        "texto_botao": "Confirmar e concluir cadastro",
-    })
-
-@require_POST
-def reenviarCodigo(req):
-    try:
-        reenviar_codigo(req.session.get(SESSAO_CADASTRO))
-    except CadastroIndisponivel as exc:
-        messages.error(req, exc.messages[0])
-        return redirect("cadastroProfissional")
-    except ErroDeCadastro as exc:
-        messages.error(req, exc.messages[0])
-    else:
-        messages.success(req, "Enviamos um novo código. O anterior deixou de valer.")
-    return redirect("confirmarCadastro")
 
 @profissional_required
 def cadastroTratamento(req):
@@ -351,56 +269,6 @@ def cadastroGestaoObjetivo(req, tratamento_id):
         "objetivos": objetivos,
         "form_novo": form_novo,
     })
-
-def loginProfissional(req):
-    destino = req.POST.get("next") or req.GET.get("next") or ""
-    if req.method == "POST":
-        form = LoginForm(req.POST)
-        if form.is_valid():
-            username = form.cleaned_data["email"].strip().lower()
-            senha = form.cleaned_data["senha"]
-            user = authenticate(req, username = username, password = senha)
-            if user is not None and hasattr(user, "profissional"):
-                login(req, user)
-                if url_has_allowed_host_and_scheme(destino, allowed_hosts={req.get_host()}):
-                    return redirect(destino)
-                return redirect("index")
-            else:
-                form.add_error(None, "Email ou senha inválidos!")
-    else:
-        form = LoginForm()
-    return render(req, "login.html", {"form": form, "next": destino})
-
-@profissional_required
-def updatePerfilProfissional(req):
-    form = ProfissionalFormUpdate(
-        req.POST if req.method == "POST" else None,
-        instance=req.profissional,
-    )
-
-    if req.method == "POST" and form.is_valid():
-        try:
-            form.save()
-        except ValidationError as exc:
-            form.add_error(None, exc)
-        else:
-            messages.success(req, "Perfil atualizado!")
-            return redirect("updatePerfilProfissional")
-
-    return render(req, "cadastro.html", {
-        "form": form,
-        "titulo": "Atualizar perfil",
-        "subtitulo": "Altere seus dados de contato.",
-        "link_url": reverse("index"),
-        "link_texto": "Voltar à agenda",
-        "texto_botao": "Salvar",
-    })
-
-@require_POST
-def logoutProfissional(req):
-    logout(req)
-    messages.success(req, "Você saiu da sua conta.")
-    return redirect("login")
 
 @profissional_required
 def cadastroPaciente(req):

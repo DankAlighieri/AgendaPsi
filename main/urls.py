@@ -21,11 +21,7 @@ from agenda import views
 
 urlpatterns = [
     path('', include('agenda.urls')),
+    path('', include('contas.urls')),
     path('admin/', admin.site.urls),
     path('', views.index, name='index'),
-    path('cadastroProfissional/', views.cadastroProfissional, name = "cadastroProfissional"),
-    path('cadastroProfissional/confirmar/', views.confirmarCadastro, name="confirmarCadastro"),
-    path('cadastroProfissional/reenviar/', views.reenviarCodigo, name="reenviarCodigo"),
-    path('login/', views.loginProfissional, name="login"),
-    path('logout/', views.logoutProfissional, name="logout"),
 ]
