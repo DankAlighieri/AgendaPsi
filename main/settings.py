@@ -15,9 +15,25 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 from django.core.exceptions import ImproperlyConfigured
+from dotenv import dotenv_values
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
+
+_LOCAL_ENV_FILE = BASE_DIR / '.env'
+if not _LOCAL_ENV_FILE.is_file():
+    _LOCAL_ENV_FILE = BASE_DIR / 'env'
+_LOCAL_ENV = dotenv_values(_LOCAL_ENV_FILE)
+
+
+def _google_setting(name):
+    return os.environ.get(name) or _LOCAL_ENV.get(name)
+
+
+GOOGLE_CLIENT_ID = _google_setting('GOOGLE_CLIENT_ID')
+GOOGLE_CLIENT_SECRET = _google_setting('GOOGLE_CLIENT_SECRET')
+GOOGLE_REDIRECT_URI = _google_setting('GOOGLE_REDIRECT_URI')
+TOKEN_ENCRYPTION_KEY = _google_setting('TOKEN_ENCRYPTION_KEY')
 
 
 # Quick-start development settings - unsuitable for production

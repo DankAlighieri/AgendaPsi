@@ -8,3 +8,4 @@ credentials.txt
 
 # Ambiente local
 venv/
+env
