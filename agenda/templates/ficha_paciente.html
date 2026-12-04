@@ -29,6 +29,19 @@
                 {% endif %}
                 <p><strong>Objetivo geral:</strong> {{ tratamento.objetivo|default:"Não informado" }}</p>
 
+                <p><a href="{% url 'cadastroGestaoObjetivo' tratamento.pk %}">Objetivos</a>{% if tratamento.ativo %} · <a href="{% url 'edicaoTratamento' tratamento.pk %}">Editar</a>{% endif %}</p>
+                {% if tratamento.ativo %}
+                    <details class="cancelar">
+                        <summary>Encerrar tratamento</summary>
+                        <form method="post" action="{% url 'encerramentoTratamento' tratamento.pk %}">
+                            {% csrf_token %}
+                            <input type="hidden" name="versao" value="{{ tratamento.versao }}">
+                            <p>O histórico é preservado. O tratamento e seus objetivos passam a ser somente leitura, sem reativação.</p>
+                            <button type="submit" class="perigo">Confirmar encerramento</button>
+                        </form>
+                    </details>
+                {% endif %}
+
                 <h4>Objetivos terapêuticos</h4>
                 {% with objetivos=tratamento.objetivos.all %}
                     {% if objetivos %}

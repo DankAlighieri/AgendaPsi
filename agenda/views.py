@@ -8,10 +8,10 @@ from .models import AcessoFichaPaciente, Consulta, Tratamento, Paciente
 from .services import agendar_consulta, criar_horario_individual, criar_horarios_lote, horarios_futuros, intervalo_semana, agrupar_por_dia, ChaveIdempotenciaReutilizada, ConflitoAgendamento, agendar_consulta, agendamento_ja_processado, remarcar_consulta, ConsultaDesatualizada, cancelar_consulta
 from .services import PacienteComRegistrosClinicos, excluir_paciente, inativar_paciente, registros_clinicos
 from .cadastro import CadastroIndisponivel, CodigoInvalido, ErroDeCadastro, FalhaNoEnvio, LimiteDeEnvio, buscar_pendente, confirmar_cadastro, iniciar_cadastro, reenviar_codigo
-from .forms import CodigoConfirmacaoForm
+from .forms import CodigoConfirmacaoForm, TratamentoFormEdicao, VersaoForm
+from .services import FalhaNaAuditoria, TratamentoDesatualizado, TratamentoEncerrado, atualizar_status_objetivo, atualizar_tratamento, cadastrar_objetivo, encerrar_tratamento
 from .decorators import profissional_required
 from django.core.exceptions import ValidationError
-from django.db.models import F
 from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib import messages
 from django.contrib.auth import authenticate, login, logout
@@ -151,6 +151,120 @@ def cadastroTratamento(req):
         "texto_botao": "Cadastrar",
     })
 
+def _tratamento_do_profissional(req, tratamento_id):
+    return get_object_or_404(
+        Tratamento.objects.select_related("paciente"),
+        pk=tratamento_id,
+        paciente__profissional=req.profissional,
+    )
+
+
+def _recusa_de_tratamento(req, tratamento, mensagem):
+    return render(req, "tratamento_aviso.html", {
+        "tratamento": tratamento,
+        "mensagem": mensagem,
+    }, status=409)
+
+
+def _falha_na_auditoria(req, tratamento):
+    logger.exception(
+        "Falha ao auditar o tratamento %s pelo profissional %s",
+        tratamento.pk,
+        req.profissional.pk,
+    )
+    return HttpResponse(
+        "Não foi possível registrar a auditoria. Nada foi alterado.",
+        status=503,
+        content_type="text/plain; charset=utf-8",
+    )
+
+
+@profissional_required
+def edicao_tratamento(req, tratamento_id):
+    tratamento = _tratamento_do_profissional(req, tratamento_id)
+    encerrado = TratamentoEncerrado().messages[0]
+    status = 200
+
+    if not tratamento.ativo:
+        if req.method == "POST":
+            return _recusa_de_tratamento(req, tratamento, encerrado)
+        messages.error(req, encerrado)
+        return redirect("fichaPaciente", paciente_id=tratamento.paciente_id)
+
+    if req.method == "POST":
+        form = TratamentoFormEdicao(req.POST)
+        if form.is_valid():
+            try:
+                alterados = atualizar_tratamento(
+                    profissional=req.profissional,
+                    tratamento_id=tratamento.pk,
+                    versao=form.cleaned_data["versao"],
+                    dados=form.cleaned_data,
+                    correlation_id=uuid4(),
+                )
+            except TratamentoEncerrado:
+                return _recusa_de_tratamento(req, tratamento, encerrado)
+            except TratamentoDesatualizado as exc:
+                # Recarrega o formulário com o que está gravado agora.
+                tratamento.refresh_from_db()
+                form = TratamentoFormEdicao(instance=tratamento)
+                messages.error(req, exc.messages[0])
+                status = 409
+            except FalhaNaAuditoria:
+                return _falha_na_auditoria(req, tratamento)
+            else:
+                if alterados:
+                    messages.success(req, "Tratamento atualizado.")
+                else:
+                    messages.info(req, "Nenhum dado foi alterado.")
+                return redirect("fichaPaciente", paciente_id=tratamento.paciente_id)
+    else:
+        form = TratamentoFormEdicao(instance=tratamento)
+
+    return render(req, "edicao_tratamento.html", {
+        "tratamento": tratamento,
+        "form": form,
+    }, status=status)
+
+
+@profissional_required
+@require_POST
+def encerramento_tratamento(req, tratamento_id):
+    tratamento = _tratamento_do_profissional(req, tratamento_id)
+    form = VersaoForm(req.POST)
+    # Repetir o encerramento não depende da versão enviada.
+    if not form.is_valid() and tratamento.ativo:
+        return HttpResponseBadRequest("Versão inválida.")
+
+    try:
+        encerrou = encerrar_tratamento(
+            profissional=req.profissional,
+            tratamento_id=tratamento.pk,
+            versao=form.cleaned_data.get("versao"),
+            correlation_id=uuid4(),
+        )
+    except TratamentoDesatualizado as exc:
+        return _recusa_de_tratamento(req, tratamento, exc.messages[0])
+    except FalhaNaAuditoria:
+        return _falha_na_auditoria(req, tratamento)
+
+    if encerrou:
+        messages.success(req, "Tratamento encerrado.")
+    else:
+        messages.info(req, "O tratamento já está encerrado.")
+    return redirect("fichaPaciente", paciente_id=tratamento.paciente_id)
+
+
+def _objetivos_somente_leitura(req, tratamento):
+    """Recusa a escrita e mostra os objetivos como estão."""
+    tratamento.ativo = False
+    return render(req, "gestao_objetivos.html", {
+        "tratamento": tratamento,
+        "objetivos": [(o, None) for o in tratamento.objetivos.order_by("pk")],
+        "recusado": True,
+    }, status=409)
+
+
 @profissional_required
 def cadastroGestaoObjetivo(req, tratamento_id):
     # filtro contra Broken access
@@ -164,6 +278,9 @@ def cadastroGestaoObjetivo(req, tratamento_id):
     form_status_enviado = None
     objetivo_enviado_id = None
 
+    if req.method == "POST" and not tratamento.ativo:
+        return _objetivos_somente_leitura(req, tratamento)
+
     if req.method == "POST":
         acao = req.POST.get("acao")
 
@@ -171,9 +288,14 @@ def cadastroGestaoObjetivo(req, tratamento_id):
             form_novo = GestaoObjetivosForm(req.POST)
 
             if form_novo.is_valid():
-                objetivo = form_novo.save(commit=False)
-                objetivo.tratamento = tratamento
-                objetivo.save()
+                try:
+                    cadastrar_objetivo(
+                        profissional=req.profissional,
+                        tratamento_id=tratamento.pk,
+                        descricao=form_novo.cleaned_data["descricao"],
+                    )
+                except TratamentoEncerrado:
+                    return _objetivos_somente_leitura(req, tratamento)
                 messages.success(req, "Objetivo cadastrado.")
                 return redirect("cadastroGestaoObjetivo", tratamento_id=tratamento.pk)
 
@@ -188,17 +310,19 @@ def cadastroGestaoObjetivo(req, tratamento_id):
                 req.POST, auto_id=f"id_objetivo_{objetivo.pk}_%s"
             )
 
-            # atomic
             if form_status_enviado.is_valid():
-                atualizados = tratamento.objetivos.filter(
-                    pk=objetivo.pk,
-                    versao=form_status_enviado.cleaned_data["versao"],
-                ).update(
-                    status=form_status_enviado.cleaned_data["status"],
-                    versao=F("versao") + 1, # mantendo o controle otimista de versao
-                )
+                try:
+                    atualizou = atualizar_status_objetivo(
+                        profissional=req.profissional,
+                        tratamento_id=tratamento.pk,
+                        objetivo_id=objetivo.pk,
+                        status=form_status_enviado.cleaned_data["status"],
+                        versao=form_status_enviado.cleaned_data["versao"],
+                    )
+                except TratamentoEncerrado:
+                    return _objetivos_somente_leitura(req, tratamento)
 
-                if atualizados:
+                if atualizou:
                     messages.success(req, "Status atualizado.")
                 else:
                     messages.error(

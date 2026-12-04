@@ -221,6 +221,9 @@ class Tratamento(models.Model):
 
     ativo = models.BooleanField(default=True)
 
+    # Aumenta a cada edição ou encerramento: controle otimista.
+    versao = models.PositiveIntegerField('Versão', default=0)
+
     def __str__(self):
         return f'Tratamento de {self.paciente} desde {self.data_inicio:%d/%m/%Y}'
 
@@ -400,3 +403,61 @@ class AcessoFichaPaciente(models.Model):
             f'Acesso do profissional {self.profissional_id} '
             f'à ficha do paciente {self.paciente_id} em {self.acessado_em}'
         )
+
+
+class AuditoriaImutavel(Exception):
+    """A trilha de auditoria só aceita inclusões."""
+
+
+class RegistroAuditoriaQuerySet(models.QuerySet):
+    # bulk_update passa por update().
+    def update(self, **kwargs):
+        raise AuditoriaImutavel('Registros de auditoria não podem ser alterados.')
+
+    def delete(self):
+        raise AuditoriaImutavel('Registros de auditoria não podem ser apagados.')
+
+
+class RegistroAuditoria(models.Model):
+    """Quem mudou o quê em um registro clínico (P3). Nunca guarda valores."""
+
+    class Acao(models.TextChoices):
+        EDICAO = 'EDICAO', 'Edição'
+        ENCERRAMENTO = 'ENCERRAMENTO', 'Encerramento'
+
+    # Sem chaves estrangeiras: a trilha sobrevive aos registros que descreve.
+    profissional_id = models.PositiveBigIntegerField('Profissional (id)')
+    entidade = models.CharField(max_length=30)
+    registro_id = models.PositiveBigIntegerField('Registro (id)')
+    acao = models.CharField('Ação', max_length=12, choices=Acao.choices)
+    campos = models.JSONField('Campos alterados', default=list)
+    ocorrido_em = models.DateTimeField(
+        'Ocorrido em', default=timezone.now, editable=False
+    )
+    correlation_id = models.UUIDField('Correlation ID')
+
+    objects = RegistroAuditoriaQuerySet.as_manager()
+
+    class Meta:
+        verbose_name = 'registro de auditoria'
+        verbose_name_plural = 'registros de auditoria'
+        ordering = ['-ocorrido_em', '-pk']
+        indexes = [
+            models.Index(
+                fields=['entidade', 'registro_id', 'ocorrido_em'],
+                name='auditoria_registro_idx',
+            ),
+        ]
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            raise AuditoriaImutavel('Registros de auditoria não podem ser alterados.')
+        # Impede que uma instância nova com id existente vire UPDATE.
+        kwargs['force_insert'] = True
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise AuditoriaImutavel('Registros de auditoria não podem ser apagados.')
+
+    def __str__(self):
+        return f'{self.get_acao_display()} de {self.entidade} {self.registro_id}'
