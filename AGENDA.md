@@ -35,6 +35,23 @@ Os demais comandos `python` deste documento usam o mesmo interpretador do
 3. Em **Cadastrar nova consulta**, selecione o paciente e um horário livre.
 4. A página inicial e `/agenda/` mostram os horários livres e ocupados.
 
+## Aplicações
+
+O projeto tem duas aplicações próprias (requisito RO08); `main` é só a
+configuração.
+
+| Aplicação | Conteúdo |
+| --- | --- |
+| `agenda` | Domínio: pacientes, horários, consultas, registro clínico e tratamentos. Guarda **todos os modelos**, inclusive `Profissional` e `CadastroPendente`, e o decorator `profissional_required` (`agenda/decorators.py`). |
+| `contas` | Conta do profissional: cadastro com confirmação de e-mail (`contas/cadastro.py`), login, logout e edição de perfil. Não tem modelos nem migrações. |
+
+A dependência tem um só sentido: `contas` importa da `agenda` (modelos, o
+decorator e o formulário genérico `cadastro.html`), e a `agenda` nunca importa
+`contas`. A ligação inversa é só por nome de URL (`login`, `logout`,
+`updatePerfilProfissional`), sem namespace, com os mesmos caminhos de antes da
+separação. Os templates de `contas` ficam em `contas/templates/contas/`, para
+não colidir com os da `agenda`.
+
 ## Banco de dados
 
 O projeto usa PostgreSQL (requisito RO06). A conexão vem da variável
@@ -55,7 +72,7 @@ $env:DATABASE_URL = "postgresql://agendapsi:agendapsi_dev@127.0.0.1:5433/agendap
 Rodar os testes no PostgreSQL (com `DATABASE_URL` definida na sessão):
 
 ```powershell
-.\venv\Scripts\python.exe manage.py test agenda
+.\venv\Scripts\python.exe manage.py test agenda contas
 ```
 
 A VM do Vagrant continua em SQLite, pois o `scripts/bootstrap.sh` não configura
@@ -70,7 +87,7 @@ Para recriar dados fictícios em um banco novo:
 Enviar o formulário de cadastro não cria a conta. Os dados ficam em
 `CadastroPendente` (senha e código só como hash), um código de 6 dígitos é
 enviado e a conta nasce quando ele é informado em
-`/cadastroProfissional/confirmar/`. A regra fica em `agenda/cadastro.py`:
+`/cadastroProfissional/confirmar/`. A regra fica em `contas/cadastro.py`:
 
 - o código vale 10 minutos e aceita até 5 tentativas;
 - **Reenviar código** gera outro e invalida o anterior, com intervalo mínimo de
@@ -308,5 +325,5 @@ python manage.py makemigrations --check --dry-run
 ```
 
 ```powershell
-python manage.py test agenda
+python manage.py test agenda contas
 ```
