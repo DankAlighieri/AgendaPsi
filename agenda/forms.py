@@ -7,6 +7,17 @@ from django.db import transaction, IntegrityError
 from django.utils import timezone
 from .models import Agenda, Paciente, Profissional,Tratamento, ObjetivoTerapeutico
 from .services import MAX_SEMANAS_LOTE, horarios_futuros
+def validar_periodo(form, cleaned):
+    data_inicio = cleaned.get("data_inicio")
+    data_fim_prevista = cleaned.get("data_fim_prevista")
+
+    if data_inicio and data_fim_prevista and data_fim_prevista < data_inicio:
+        form.add_error(
+            "data_fim_prevista",
+            "A data de término prevista não pode ser anterior à data de início.",
+        )
+
+
 ###
 # Reutilizando o modelo de dados ja definido
 class TratamentoFormCadastro(forms.ModelForm):
@@ -53,20 +64,49 @@ class TratamentoFormCadastro(forms.ModelForm):
 
     def clean(self):
         cleaned = super().clean()
-        data_inicio = cleaned.get("data_inicio")
-        data_fim_prevista = cleaned.get("data_fim_prevista")
-
-        if (
-            data_inicio
-            and data_fim_prevista
-            and data_fim_prevista < data_inicio
-        ):
-            self.add_error(
-                "data_fim_prevista",
-                "A data de término prevista não pode ser anterior à data de início.",
-            )
-
+        validar_periodo(self, cleaned)
         return cleaned
+
+
+class VersaoForm(forms.Form):
+    versao = forms.IntegerField(min_value=0, widget=forms.HiddenInput)
+
+
+class TratamentoFormEdicao(forms.ModelForm):
+    data_inicio = forms.DateField(
+        label="Data de início",
+        widget=forms.DateInput(attrs={"type": "date"}, format="%Y-%m-%d"),
+    )
+    data_fim_prevista = forms.DateField(
+        label="Data de término prevista",
+        required=False,
+        widget=forms.DateInput(attrs={"type": "date"}, format="%Y-%m-%d"),
+    )
+    frequencia = forms.ChoiceField(
+        label="Frequência",
+        choices=Tratamento.Frequencia.choices,
+    )
+    objetivo = forms.CharField(
+        label="Objetivo",
+        required=False,
+        widget=forms.Textarea(attrs={"rows": 4}),
+    )
+    versao = forms.IntegerField(min_value=0, widget=forms.HiddenInput)
+
+    class Meta:
+        model = Tratamento
+        # Paciente e situação não são editáveis.
+        fields = ["data_inicio", "data_fim_prevista", "frequencia", "objetivo"]
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.initial["versao"] = self.instance.versao
+
+    def clean(self):
+        cleaned = super().clean()
+        validar_periodo(self, cleaned)
+        return cleaned
+
 
 class GestaoObjetivosForm(forms.ModelForm):
     class Meta:

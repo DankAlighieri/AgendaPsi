@@ -1,0 +1,11 @@
+{% extends "base_agenda.html" %}
+{% block title %}Editar tratamento | AgendaPsi{% endblock %}
+{% block content %}
+<h1>Editar tratamento — {{ tratamento.paciente.nome }}</h1>
+<form method="post">
+    {% csrf_token %}
+    {{ form.as_p }}
+    <button type="submit">Salvar alterações</button>
+</form>
+<p><a href="{% url 'fichaPaciente' tratamento.paciente_id %}">Voltar à ficha</a></p>
+{% endblock %}
