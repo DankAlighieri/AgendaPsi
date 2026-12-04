@@ -3,12 +3,19 @@
 {% block content %}
 <h1>Objetivos terapêuticos — {{ tratamento.paciente.nome }}</h1>
 <p>Tratamento iniciado em {{ tratamento.data_inicio|date:"d/m/Y" }} ({{ tratamento.get_frequencia_display }}).</p>
+{% if not tratamento.ativo %}
+<p class="aviso" role="{% if recusado %}alert{% else %}note{% endif %}">
+    {% if recusado %}Nada foi alterado. {% endif %}Este tratamento está encerrado: os objetivos são somente leitura.
+</p>
+{% endif %}
+<p><a href="{% url 'fichaPaciente' tratamento.paciente_id %}">Voltar à ficha</a></p>
 
 <h2>Objetivos cadastrados</h2>
 {% for objetivo, form_status in objetivos %}
 <section>
     <p>{{ objetivo.descricao|linebreaksbr }}</p>
     <p>Status atual: <strong>{{ objetivo.get_status_display }}</strong></p>
+    {% if tratamento.ativo %}
     <form method="post">
         {% csrf_token %}
         <input type="hidden" name="acao" value="status">
@@ -16,11 +23,13 @@
         {{ form_status.as_p }}
         <button type="submit">Atualizar status</button>
     </form>
+    {% endif %}
 </section>
 {% empty %}
 <p>Nenhum objetivo cadastrado.</p>
 {% endfor %}
 
+{% if tratamento.ativo %}
 <h2>Novo objetivo</h2>
 <form method="post">
     {% csrf_token %}
@@ -28,4 +37,5 @@
     {{ form_novo.as_p }}
     <button type="submit">Cadastrar objetivo</button>
 </form>
+{% endif %}
 {% endblock %}

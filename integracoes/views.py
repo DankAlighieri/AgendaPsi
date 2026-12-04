@@ -5,9 +5,9 @@ from django.shortcuts import redirect, render
 from django.views.decorators.http import require_POST
 
 from agenda.decorators import profissional_required
-from google_oauth import criar_flow
 from .models import GoogleCredencial
-from cifra import cifrar, decifrar
+from .cifra import cifrar, decifrar
+from .google_oauth import criar_flow
 
 # Create your views here.
 @profissional_required
@@ -15,23 +15,29 @@ def google_conectar(request):
     flow = criar_flow()
     url, state = flow.authorization_url(access_type='offline', prompt='consent')
     request.session['google_oauth_state'] = state
+    request.session['google_oauth_code_verifier'] = flow.code_verifier
     return redirect(url)
 
 @profissional_required
 def google_callback(request):
     state = request.session.pop('google_oauth_state', None)
-    if not state or state != request.GET.get('state'):
+    code_verifier = request.session.pop('google_oauth_code_verifier', None)
+    if (
+        not state
+        or state != request.GET.get('state')
+        or not code_verifier
+    ):
         return HttpResponseBadRequest('Requisição inválida.')
     if 'error' in request.GET:  # o usuário negou o acesso
         messages.error(request, 'A conexão com o Google Agenda não foi autorizada.')
-        return redirect('perfil')
+        return redirect('updatePerfilProfissional')
 
-    flow = criar_flow(state=state)
+    flow = criar_flow(state=state, code_verifier=code_verifier)
     flow.fetch_token(authorization_response=request.build_absolute_uri())
     creds = flow.credentials
     if not creds.refresh_token:
         messages.error(request, 'O Google não devolveu a autorização. Tente de novo.')
-        return redirect('perfil')
+        return redirect('updatePerfilProfissional')
 
     GoogleCredencial.objects.update_or_create(
         profissional=request.profissional,
@@ -41,7 +47,7 @@ def google_callback(request):
         },
     )
     messages.success(request, 'Google Agenda conectado.')
-    return redirect('perfil')
+    return redirect('updatePerfilProfissional')
 
 @profissional_required
 @require_POST
@@ -54,4 +60,4 @@ def google_desconectar(request):
         except requests.RequestException:
             pass  # mesmo se a revogação falhar, remova a credencial local
         cred.delete()
-    return redirect('perfil')
+    return redirect('updatePerfilProfissional')

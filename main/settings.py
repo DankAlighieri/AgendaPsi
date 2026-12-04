@@ -15,32 +15,28 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 from django.core.exceptions import ImproperlyConfigured
-from dotenv import dotenv_values
+from dotenv import load_dotenv
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-_LOCAL_ENV_FILE = BASE_DIR / '.env'
-if not _LOCAL_ENV_FILE.is_file():
-    _LOCAL_ENV_FILE = BASE_DIR / 'env'
-_LOCAL_ENV = dotenv_values(_LOCAL_ENV_FILE)
+# Variáveis já definidas no ambiente têm prioridade sobre o arquivo.
+_ENV_FILE = BASE_DIR / '.env'
+if not _ENV_FILE.is_file():
+    _ENV_FILE = BASE_DIR / 'env'
+load_dotenv(_ENV_FILE, override=False)
 
-
-def _google_setting(name):
-    return os.environ.get(name) or _LOCAL_ENV.get(name)
-
-
-GOOGLE_CLIENT_ID = _google_setting('GOOGLE_CLIENT_ID')
-GOOGLE_CLIENT_SECRET = _google_setting('GOOGLE_CLIENT_SECRET')
-GOOGLE_REDIRECT_URI = _google_setting('GOOGLE_REDIRECT_URI')
-TOKEN_ENCRYPTION_KEY = _google_setting('TOKEN_ENCRYPTION_KEY')
+GOOGLE_CLIENT_ID = os.environ.get('GOOGLE_CLIENT_ID')
+GOOGLE_CLIENT_SECRET = os.environ.get('GOOGLE_CLIENT_SECRET')
+GOOGLE_REDIRECT_URI = os.environ.get('GOOGLE_REDIRECT_URI')
+TOKEN_ENCRYPTION_KEY = os.environ.get('TOKEN_ENCRYPTION_KEY')
 
 
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/6.1/howto/deployment/checklist/
 
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'django-insecure-q#gi64o15#u7!_m(&7)fwz*f=dj62y2*=2w*cy^%cp%my*k&yb'
+SECRET_KEY = os.environ.get('SECRET')
 
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = True
@@ -58,6 +54,8 @@ INSTALLED_APPS = [
     'django.contrib.messages',
     'django.contrib.staticfiles',
     'agenda',
+    'contas',
+    'integracoes.apps.IntegracoesConfig',
 ]
 
 MIDDLEWARE = [
