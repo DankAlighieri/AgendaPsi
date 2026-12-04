@@ -26,6 +26,7 @@ from .models import (
     AcessoFichaPaciente,
     Agenda,
     Consulta,
+    HorarioRemovido,
     OutboxEvent,
     Paciente,
     Profissional,
@@ -36,11 +37,13 @@ from .services import (
     MAX_SEMANAS_LOTE,
     ChaveIdempotenciaReutilizada,
     ConflitoAgendamento,
+    HorarioComConsulta,
     agendar_consulta,
     criar_horario_individual,
     criar_horarios_lote,
     google_event_id_para,
     horarios_padrao,
+    remover_horario,
 )
 from .models import Profissional, Paciente
 from .forms import (
@@ -527,14 +530,21 @@ class AgendamentoTests(TestCase):
 
     def test_cancelamento_libera_horario(self):
         consulta = self.reservar()
-        consulta.status = Consulta.Status.CANCELADA
-        consulta.save()
+        data_hora = consulta.data_hora
+        self.assertTrue(cancelar_consulta(
+            profissional=self.profissional,
+            consulta_id=consulta.pk,
+        ))
+        consulta.refresh_from_db()
+        self.assertIsNone(consulta.agenda_id)
+        self.assertEqual(consulta.data_hora, data_hora)
         self.assertFalse(self.horario.ocupado)
         self.reservar()
         self.assertEqual(Consulta.objects.count(), 2)
 
     def test_view_cancela_consulta_e_libera_horario(self):
         consulta = self.reservar()
+        data_hora = consulta.data_hora
 
         response = self.client.post(
             reverse('cancelamentoConsulta', args=[consulta.pk])
@@ -543,10 +553,116 @@ class AgendamentoTests(TestCase):
         self.assertRedirects(response, reverse('agendaProfissional'))
         consulta.refresh_from_db()
         self.assertEqual(consulta.status, Consulta.Status.CANCELADA)
+        self.assertIsNone(consulta.agenda_id)
+        self.assertEqual(consulta.data_hora, data_hora)
         self.assertFalse(self.horario.ocupado)
 
         self.reservar()
         self.assertEqual(Consulta.objects.count(), 2)
+
+    def test_remover_horario_livre_registra_supressao_da_grade(self):
+        data_hora = self.horario.data_hora
+
+        remover_horario(
+            profissional=self.profissional,
+            horario_id=self.horario.pk,
+        )
+
+        self.assertFalse(Agenda.objects.filter(pk=self.horario.pk).exists())
+        self.assertTrue(HorarioRemovido.objects.filter(
+            profissional=self.profissional,
+            data_hora=data_hora,
+        ).exists())
+        self.assertFalse(
+            horarios_futuros(self.profissional).filter(data_hora=data_hora).exists()
+        )
+
+    def test_remover_horario_vinculado_e_bloqueado(self):
+        consulta = self.reservar()
+
+        with self.assertRaises(HorarioComConsulta):
+            remover_horario(
+                profissional=self.profissional,
+                horario_id=self.horario.pk,
+            )
+
+        self.assertTrue(Agenda.objects.filter(pk=self.horario.pk).exists())
+        self.assertEqual(consulta.agenda_id, self.horario.pk)
+        self.assertFalse(HorarioRemovido.objects.exists())
+
+    def test_cancelar_consulta_preserva_data_e_permite_remover_horario(self):
+        consulta = self.reservar()
+        data_hora = consulta.data_hora
+
+        cancelar_consulta(
+            profissional=self.profissional,
+            consulta_id=consulta.pk,
+        )
+        consulta.refresh_from_db()
+
+        self.assertEqual(consulta.status, Consulta.Status.CANCELADA)
+        self.assertIsNone(consulta.agenda_id)
+        self.assertEqual(consulta.data_hora, data_hora)
+
+        remover_horario(
+            profissional=self.profissional,
+            horario_id=self.horario.pk,
+        )
+        self.assertFalse(Agenda.objects.filter(pk=self.horario.pk).exists())
+
+    def test_view_nao_remove_horario_de_outro_profissional(self):
+        horario_outro = Agenda.objects.create(
+            profissional=self.outro,
+            data_hora=self.horario.data_hora,
+        )
+
+        response = self.client.post(
+            reverse('removerHorario', args=[horario_outro.pk])
+        )
+
+        self.assertEqual(response.status_code, 404)
+        self.assertTrue(Agenda.objects.filter(pk=horario_outro.pk).exists())
+
+    def test_pagina_propria_lista_horarios_para_remocao(self):
+        response = self.client.get(reverse('removerHorarios'))
+        action_url = reverse('removerHorario', args=[self.horario.pk])
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, '<h1>Remover horário na agenda</h1>', html=True)
+        self.assertContains(response, f'action="{action_url}"')
+        self.assertContains(response, 'href="%s"' % reverse('removerHorarios'))
+
+        cadastro_response = self.client.get(reverse('gerenciarHorarios'))
+        self.assertNotContains(cadastro_response, f'action="{action_url}"')
+
+    def test_view_remocao_redireciona_para_pagina_propria(self):
+        response = self.client.post(
+            reverse('removerHorario', args=[self.horario.pk])
+        )
+
+        self.assertRedirects(response, reverse('removerHorarios'))
+        self.assertFalse(Agenda.objects.filter(pk=self.horario.pk).exists())
+
+    def test_view_remocao_aceita_apenas_post(self):
+        response = self.client.get(
+            reverse('removerHorario', args=[self.horario.pk])
+        )
+
+        self.assertEqual(response.status_code, 405)
+        self.assertTrue(Agenda.objects.filter(pk=self.horario.pk).exists())
+
+    def test_view_traduz_protected_error_em_mensagem(self):
+        with patch(
+            'agenda.views.remover_horario_service',
+            side_effect=ProtectedError('protected', []),
+        ):
+            response = self.client.post(
+                reverse('removerHorario', args=[self.horario.pk]),
+                follow=True,
+            )
+
+        self.assertContains(response, 'Cancele ou remarque a consulta')
+        self.assertTrue(Agenda.objects.filter(pk=self.horario.pk).exists())
 
     def test_view_cancelar_consulta_repetidamente_e_idempotente(self):
         consulta = self.reservar()
@@ -1128,7 +1244,8 @@ class IsolamentoTests(TestCase):
 
     def test_nao_le_dados_de_outro_profissional(self):
         for nome in ('index', 'agendaProfissional', 'cadastroConsulta',
-                     'gerenciarHorarios', 'updatePerfilProfissional'):
+                     'gerenciarHorarios', 'removerHorarios',
+                     'updatePerfilProfissional'):
             with self.subTest(nome=nome):
                 response = self.client.get(reverse(nome))
                 self.assertNotContains(response, 'Paciente Sigiloso')
@@ -1715,6 +1832,41 @@ class AgendamentoConcorrenteTests(TransactionTestCase):
         self.assertEqual(self.ativas().count(), 1)
         self.assertEqual(OutboxEvent.objects.count(), 1)
         self.assertEqual(RequisicaoIdempotente.objects.count(), 1)
+
+    def test_remocao_concorrente_com_agendamento_nao_deixa_consulta_orfa(self):
+        paciente = Paciente.objects.create(
+            profissional=self.profissional,
+            nome='Paciente concorrente',
+            telefone='123',
+        )
+
+        resultado_agendamento, resultado_remocao = executar_em_paralelo([
+            lambda: agendar_consulta(
+                profissional=self.profissional,
+                paciente=paciente,
+                horario=self.horario,
+            ),
+            lambda: remover_horario(
+                profissional=self.profissional,
+                horario_id=self.horario.pk,
+            ),
+        ])
+
+        horario_existe = Agenda.objects.filter(pk=self.horario.pk).exists()
+        consulta = Consulta.objects.filter(paciente=paciente).first()
+        if isinstance(resultado_agendamento, Consulta):
+            self.assertIsInstance(resultado_remocao, HorarioComConsulta)
+            self.assertTrue(horario_existe)
+            self.assertEqual(consulta.agenda_id, self.horario.pk)
+        else:
+            self.assertIsInstance(resultado_agendamento, ValidationError)
+            self.assertIsNone(resultado_remocao)
+            self.assertFalse(horario_existe)
+            self.assertIsNone(consulta)
+            self.assertTrue(HorarioRemovido.objects.filter(
+                profissional=self.profissional,
+                data_hora=self.horario.data_hora,
+            ).exists())
 
 class ListarPacientesTests(TestCase):
 
@@ -2605,6 +2757,8 @@ class ExclusaoPacienteTests(TestCase):
 
     def test_inativacao_cancela_consulta_futura_e_libera_o_horario(self):
         consulta = self.agendar()
+        horario = consulta.agenda
+        data_hora = consulta.data_hora
         self.marcar_enviada(consulta)
 
         response = self.client.post(
@@ -2614,7 +2768,9 @@ class ExclusaoPacienteTests(TestCase):
         self.assertContains(response, 'Consultas futuras canceladas: 1.')
         consulta.refresh_from_db()
         self.assertEqual(consulta.status, Consulta.Status.CANCELADA)
-        self.assertFalse(consulta.agenda.ocupado)
+        self.assertIsNone(consulta.agenda_id)
+        self.assertEqual(consulta.data_hora, data_hora)
+        self.assertFalse(horario.ocupado)
         self.assertEqual(
             self.exclusoes().get().status, OutboxEvent.Status.PENDENTE,
         )

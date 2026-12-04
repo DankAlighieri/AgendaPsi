@@ -122,6 +122,23 @@ class Agenda(models.Model):
         return f'{horario:%d/%m/%Y %H:%M} - {self.profissional}'
 
 
+class HorarioRemovido(models.Model):
+    profissional = models.ForeignKey(
+        Profissional,
+        on_delete=models.CASCADE,
+        related_name='horarios_removidos'
+    )
+
+    data_hora = models.DateTimeField('Data de horario')
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['profissional', 'data_hora'],
+                name='horario_removido_unico',
+            ),
+        ]
+
 class Consulta(models.Model):
     class SyncStatusGoogleCalendar(models.TextChoices):
         PENDENTE = 'PENDENTE', 'Pendente'
