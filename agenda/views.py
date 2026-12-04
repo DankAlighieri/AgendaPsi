@@ -2,11 +2,13 @@ from datetime import date, timedelta
 from uuid import uuid4
 import logging
 from django.db import DatabaseError
+from django.db.models import ProtectedError
 from django.http import HttpResponse, HttpResponseBadRequest
 from .forms import ConsultaForm, HorarioIndividualForm, HorariosLoteForm, PacienteFormCadastro, TratamentoFormCadastro,PacienteFormUpdate, GestaoObjetivosForm, StatusObjetivoForm, RemarcacaoForm
-from .models import AcessoFichaPaciente, Consulta, Tratamento, Paciente
+from .models import AcessoFichaPaciente, Agenda, Consulta, Tratamento, Paciente
 from .services import agendar_consulta, criar_horario_individual, criar_horarios_lote, horarios_futuros, intervalo_semana, agrupar_por_dia, ChaveIdempotenciaReutilizada, ConflitoAgendamento, agendar_consulta, agendamento_ja_processado, remarcar_consulta, ConsultaDesatualizada, cancelar_consulta
 from .services import PacienteComRegistrosClinicos, excluir_paciente, inativar_paciente, registros_clinicos
+from .services import HorarioComConsulta, remover_horario as remover_horario_service
 from .forms import TratamentoFormEdicao, VersaoForm
 from .services import FalhaNaAuditoria, TratamentoDesatualizado, TratamentoEncerrado, atualizar_status_objetivo, atualizar_tratamento, cadastrar_objetivo, encerrar_tratamento
 from .decorators import profissional_required
@@ -592,6 +594,34 @@ def cancelamento_consulta(req, consulta_id):
         return redirect(destino)
     return redirect(f"{destino}?semana={semana.isoformat()}")
 
+
+@profissional_required
+@require_POST
+def remover_horario_view(req, horario_id):
+    get_object_or_404(
+        Agenda,
+        pk=horario_id,
+        profissional=req.profissional,
+    )
+    try:
+        remover_horario_service(
+            profissional=req.profissional,
+            horario_id=horario_id,
+        )
+    except HorarioComConsulta as exc:
+        messages.error(req, exc.messages[0])
+    except ProtectedError:
+        messages.error(
+            req,
+            'Cancele ou remarque a consulta antes de remover este horário.',
+        )
+    except ValidationError as exc:
+        messages.error(req, exc.messages[0])
+    else:
+        messages.success(req, 'Horário removido.')
+    return redirect('removerHorarios')
+
+
 @profissional_required
 def gerenciar_horarios(req):
     profissional = req.profissional
@@ -657,4 +687,11 @@ def gerenciar_horarios(req):
         'form_individual': form_individual,
         'form_lote': form_lote,
         'horarios': horarios_futuros(profissional),
+    })
+
+
+@profissional_required
+def remover_horarios(req):
+    return render(req, 'remover_horarios.html', {
+        'horarios': horarios_futuros(req.profissional),
     })

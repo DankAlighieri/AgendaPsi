@@ -11,7 +11,7 @@ from uuid import NAMESPACE_URL, uuid5
 from .models import (
     Agenda, Atividade, Consulta, LoteAgenda, ObjetivoTerapeutico,
     ObservacaoConsulta, OutboxEvent, Paciente, RegistroAuditoria,
-    RequisicaoIdempotente, Tratamento,
+    RequisicaoIdempotente, Tratamento, HorarioRemovido
 )
 
 
@@ -36,9 +36,18 @@ def horarios_padrao(profissional):
     existentes = set(Agenda.objects.filter(
         profissional=profissional, data_hora__in=datas
     ).values_list('data_hora', flat=True))
+
+    excluidos = set(
+        HorarioRemovido.objects.filter(
+            profissional=profissional,
+            data_hora__in=datas,
+        ).values_list('data_hora', flat=True)
+    )
+
     Agenda.objects.bulk_create([
         Agenda(profissional=profissional, data_hora=inicio, automatico=True)
-        for inicio in datas if inicio not in existentes
+        for inicio in datas
+        if inicio not in existentes and inicio not in excluidos
     ], ignore_conflicts=True)
     return Agenda.objects.filter(profissional=profissional, data_hora__in=datas)
 
@@ -115,6 +124,32 @@ class ConflitoAgendamento(ValidationError):
 
 class ChaveIdempotenciaReutilizada(ValidationError):
     """Mesma Idempotency-Key com dados diferentes. A view responde 422."""
+
+
+class HorarioComConsulta(ValidationError):
+    """O horário não pode ser removido enquanto houver consulta vinculada."""
+
+
+def remover_horario(*, profissional, horario_id):
+    """Remove um horário livre e registra a supressão da grade automática."""
+    try:
+        with transaction.atomic():
+            horario = Agenda.objects.select_for_update().get(
+                pk=horario_id,
+                profissional=profissional,
+            )
+            if Consulta.objects.filter(agenda_id=horario.pk).exists():
+                raise HorarioComConsulta(
+                    'Cancele ou remarque a consulta antes de remover este horário.'
+                )
+
+            HorarioRemovido.objects.get_or_create(
+                profissional=profissional,
+                data_hora=horario.data_hora,
+            )
+            horario.delete()
+    except Agenda.DoesNotExist as exc:
+        raise ValidationError('Horário indisponível para este profissional.') from exc
 
 
 def google_event_id_para(consulta_id):
@@ -364,7 +399,11 @@ def cancelar_consulta(*, profissional, consulta_id):
             # O filtro por status vale mesmo sem SELECT ... FOR UPDATE
             atualizadas = Consulta.objects.filter(
                 pk=consulta.pk, status=Consulta.Status.AGENDADA,
-            ).update(status=Consulta.Status.CANCELADA, versao=F('versao') + 1)
+            ).update(
+                status=Consulta.Status.CANCELADA,
+                versao=F('versao') + 1,
+                agenda=None,
+            )
             if not atualizadas:
                 consulta.refresh_from_db()
                 if consulta.status == Consulta.Status.CANCELADA:
@@ -426,6 +465,11 @@ def criar_horario_individual(*, profissional, data, hora):
 
     try:
         with transaction.atomic():
+            HorarioRemovido.objects.filter(
+                profissional=profissional,
+                data_hora=data_hora,
+            ).delete()
+
             # Um horário gerado pela grade passa a ser do profissional.
             adotados = Agenda.objects.filter(
                 profissional=profissional,
@@ -532,6 +576,11 @@ def criar_horarios_lote(
 
             if conflitos:
                 raise ValidationError(_mensagem_conflitos(conflitos))
+
+            HorarioRemovido.objects.filter(
+                profissional=profissional,
+                data_hora__in=horarios,
+            ).delete()
 
             LoteAgenda.objects.create(
                 profissional=profissional,
