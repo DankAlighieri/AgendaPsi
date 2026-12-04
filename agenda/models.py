@@ -12,9 +12,27 @@ class Profissional(models.Model):
         on_delete=models.CASCADE,
         related_name='profissional',
     )
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='profissional',
+    )
     nome = models.CharField(max_length=150)
     email = models.EmailField(unique=True)
     telefone = models.CharField(max_length=20)
+    crp = models.CharField(
+        max_length=20,
+        unique=True,
+        validators=[
+            RegexValidator(
+                regex=r"\A[0-9]{6,8}\Z",
+                message=(
+                    "Informe um CRP válido: região (2 dígitos) e "
+                    "registro (4 a 6 dígitos)."
+                ),
+            )
+        ],
+    )
     crp = models.CharField(
         max_length=20,
         unique=True,

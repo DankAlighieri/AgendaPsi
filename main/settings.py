@@ -21,7 +21,15 @@ from dotenv import load_dotenv
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 # Variáveis já definidas no ambiente têm prioridade sobre o arquivo.
-load_dotenv(BASE_DIR / '.env', override=False)
+_ENV_FILE = BASE_DIR / '.env'
+if not _ENV_FILE.is_file():
+    _ENV_FILE = BASE_DIR / 'env'
+load_dotenv(_ENV_FILE, override=False)
+
+GOOGLE_CLIENT_ID = os.environ.get('GOOGLE_CLIENT_ID')
+GOOGLE_CLIENT_SECRET = os.environ.get('GOOGLE_CLIENT_SECRET')
+GOOGLE_REDIRECT_URI = os.environ.get('GOOGLE_REDIRECT_URI')
+TOKEN_ENCRYPTION_KEY = os.environ.get('TOKEN_ENCRYPTION_KEY')
 
 
 # Quick-start development settings - unsuitable for production
@@ -47,6 +55,7 @@ INSTALLED_APPS = [
     'django.contrib.staticfiles',
     'agenda',
     'contas',
+    'integracoes.apps.IntegracoesConfig',
 ]
 
 MIDDLEWARE = [

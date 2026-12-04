@@ -37,17 +37,18 @@ Os demais comandos `python` deste documento usam o mesmo interpretador do
 
 ## Aplicações
 
-O projeto tem duas aplicações próprias (requisito RO08); `main` é só a
+O projeto tem três aplicações próprias (requisito RO08); `main` é só a
 configuração.
 
 | Aplicação | Conteúdo |
 | --- | --- |
 | `agenda` | Domínio: pacientes, horários, consultas, registro clínico e tratamentos. Guarda **todos os modelos**, inclusive `Profissional` e `CadastroPendente`, e o decorator `profissional_required` (`agenda/decorators.py`). |
 | `contas` | Conta do profissional: cadastro com confirmação de e-mail (`contas/cadastro.py`), login, logout e edição de perfil. Não tem modelos nem migrações. |
+| `integracoes` | Integrações externas. Atualmente concentra o OAuth do Google Calendar, as views de conectar/callback/desconectar e o modelo `GoogleCredencial`, com migration própria. |
 
-A dependência tem um só sentido: `contas` importa da `agenda` (modelos, o
-decorator e o formulário genérico `cadastro.html`), e a `agenda` nunca importa
-`contas`. A ligação inversa é só por nome de URL (`login`, `logout`,
+`contas` e `integracoes` dependem de `agenda` para o profissional e o decorator
+de acesso; `agenda` não importa essas aplicações. A ligação inversa de `agenda`
+para `contas` é só por nome de URL (`login`, `logout`,
 `updatePerfilProfissional`), sem namespace, com os mesmos caminhos de antes da
 separação. Os templates de `contas` ficam em `contas/templates/contas/`, para
 não colidir com os da `agenda`.
@@ -315,12 +316,57 @@ python manage.py popular_banco --senha "defina-uma-senha"
 `seed_fake_data` gera uma carga maior; `--clear` apaga antes os dados da agenda.
 Sem `--senha`, os profissionais criados não conseguem entrar.
 
-## Google Agenda (futuro)
+## Google Calendar
 
-Nenhuma chamada ao Google é feita. O campo `Consulta.google_event_id` foi
-preservado para a futura integração. O ponto central de agendamento local é
-`agenda.services.agendar_consulta`; a sincronização futura deverá ocorrer após a
-confirmação da transação local e tratar falhas e novas tentativas.
+`integracoes` implementa a autorização OAuth do Google Calendar.
+`GoogleCredencial` guarda o refresh token cifrado e os escopos autorizados.
+O perfil oferece os botões para iniciar e revogar a conexão.
+
+Configure `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI` e
+`TOKEN_ENCRYPTION_KEY` no ambiente. O redirect URI precisa ser idêntico ao
+autorizado no cliente OAuth do Google Cloud.
+
+### Configurar em outra máquina
+
+1. Instale Python 3.12 ou superior, clone o projeto, copie `.env.example` para
+   `.env` e execute `.\scripts\bootstrap.ps1`. Sem `DATABASE_URL`, o projeto
+   usa SQLite local.
+2. No Google Cloud, habilite a **Google Calendar API**, configure a tela de
+   consentimento OAuth e crie um cliente OAuth do tipo **Web application**.
+   Se o app estiver em modo de teste, adicione a conta Google que fará o teste
+   como usuário de teste.
+3. Cadastre no cliente OAuth o URI
+   `http://localhost:8000/integracoes/google/callback/` como redirect URI
+   autorizado. Use o mesmo host e porta ao abrir o AgendaPsi no navegador.
+4. Preencha `GOOGLE_CLIENT_ID` e `GOOGLE_CLIENT_SECRET` no `.env`. Gere
+   `SECRET` e `TOKEN_ENCRYPTION_KEY` localmente com:
+
+   ```powershell
+   .\.venv\Scripts\python.exe -c "from django.core.management.utils import get_random_secret_key; print(get_random_secret_key())"
+   .\.venv\Scripts\python.exe -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+   ```
+
+   Mantenha a mesma `TOKEN_ENCRYPTION_KEY` enquanto houver credenciais
+   conectadas; trocar a chave impede decifrar os tokens já salvos. Nunca
+   versione o `.env` nem compartilhe o `GOOGLE_CLIENT_SECRET`.
+5. Para o teste local por HTTP, inicie o servidor na mesma sessão PowerShell
+   com:
+
+   ```powershell
+   $env:OAUTHLIB_INSECURE_TRANSPORT = "1"
+   .\.venv\Scripts\python.exe manage.py runserver localhost:8000
+   ```
+
+   Essa exceção é apenas para desenvolvimento local; em produção use HTTPS e
+   não defina `OAUTHLIB_INSECURE_TRANSPORT`.
+6. Cadastre ou use um profissional do AgendaPsi, entre no sistema, abra
+   `/updatePerfil` e clique em **Conectar Google Calendar**. Autorize o acesso
+   com a conta Google adicionada como usuário de teste.
+
+A autorização e a revogação estão implementadas, mas a sincronização de eventos
+de consultas com o Calendar ainda não está. `Consulta.google_event_id` e a
+outbox existente dão suporte ao trabalho futuro. A sincronização deverá ocorrer
+após a confirmação da transação local e tratar falhas e novas tentativas.
 
 ## Verificar
 

@@ -136,13 +136,14 @@ def updatePerfilProfissional(req):
             messages.success(req, "Perfil atualizado!")
             return redirect("updatePerfilProfissional")
 
-    return render(req, "cadastro.html", {
+    return render(req, "contas/perfil.html", {
         "form": form,
         "titulo": "Atualizar perfil",
         "subtitulo": "Altere seus dados de contato.",
         "link_url": reverse("index"),
         "link_texto": "Voltar à agenda",
         "texto_botao": "Salvar",
+        "google_conectado": getattr(req.profissional, "google_credencial", None) is not None,
     })
 
 @require_POST

@@ -10,9 +10,8 @@ from uuid import uuid4
 from django.apps import apps as django_apps
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
-from django.core.management import call_command
-from django.db import DatabaseError, IntegrityError, connection, transaction
-from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature,Client
+from django.db import IntegrityError, transaction
+from django.test import Client, TestCase
 from django.urls import reverse
 from django.utils import timezone
 

@@ -10,3 +10,5 @@ credentials.txt
 venv/
 # Variáveis locais com segredos (use .env.example como modelo)
 .env
+env
+.env.example

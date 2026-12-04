@@ -13,6 +13,7 @@ from django.urls import resolve, reverse
 
 from agenda.models import CadastroPendente, Profissional
 from agenda.tests import SENHA_TESTE, criar_profissional
+from integracoes.models import GoogleCredencial
 
 from .forms import ProfissionalFormCadastro, ProfissionalFormUpdate
 
@@ -370,6 +371,21 @@ class PerfilTests(TestCase):
         response = self.client.get(self.url)
         self.assertContains(response, 'ana@example.com')
         self.assertContains(response, '>Salvar</button>')
+
+    def test_pagina_exibe_botoes_de_conexao_do_google_calendar(self):
+        response = self.client.get(self.url)
+        self.assertContains(response, 'Conectar Google Calendar')
+        self.assertContains(response, f'action="{reverse("google_conectar")}"')
+
+        GoogleCredencial.objects.create(
+            profissional=self.ana,
+            refresh_token_cifrado='token-cifrado-de-teste',
+        )
+        response = self.client.get(self.url)
+        self.assertContains(response, 'Agenda Google conectada.')
+        self.assertContains(response, 'method="post"')
+        self.assertContains(response, f'action="{reverse("google_desconectar")}"')
+        self.assertContains(response, 'name="csrfmiddlewaretoken"')
 
     def test_atualiza_perfil_e_login_juntos(self):
         response = self.client.post(self.url, {'email': 'Nova@Example.com', 'telefone': '87911112222'})

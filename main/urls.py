@@ -22,6 +22,7 @@ from agenda import views
 urlpatterns = [
     path('', include('agenda.urls')),
     path('', include('contas.urls')),
+    path('integracoes/', include('integracoes.urls')),
     path('admin/', admin.site.urls),
     path('', views.index, name='index'),
 ]
