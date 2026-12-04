@@ -83,7 +83,14 @@ enviado e a conta nasce quando ele é informado em
 ### Envio de e-mail
 
 Sem `SMTP_HOST`, o e-mail é impresso no terminal. Para enviar de verdade, defina
-as variáveis de ambiente antes de iniciar o servidor (obrigatório na hospedagem):
+as variáveis abaixo. Localmente, copie `.env.example` para `.env` (ignorado pelo
+git) e preencha; o `settings.py` lê esse arquivo, e variáveis já definidas no
+ambiente têm prioridade. Na hospedagem, defina-as no painel do serviço.
+
+Com Gmail: ative a verificação em duas etapas, gere uma senha de app em
+<https://myaccount.google.com/apppasswords> e use-a em `SMTP_PASSWORD`
+(`SMTP_HOST=smtp.gmail.com`, `SMTP_PORT=587`, `SMTP_USER` e
+`DEFAULT_FROM_EMAIL` com o mesmo endereço Gmail).
 
 | Variável | Uso |
 | --- | --- |
