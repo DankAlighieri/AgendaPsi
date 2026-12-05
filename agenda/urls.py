@@ -5,6 +5,11 @@ urlpatterns = [
     path('agenda/', views.agenda_profissional, name='agendaProfissional'),
     path('consultas/nova/', views.cadastro_consulta, name='cadastroConsulta'),
     path(
+        'consultas/<int:consulta_id>/observacoes/nova/',
+        views.adicionar_observacao,
+        name='adicionarObservacao',
+    ),
+    path(
         'consultas/<int:consulta_id>/remarcar/',
         views.remarcacao_consulta,
         name='remarcacaoConsulta',

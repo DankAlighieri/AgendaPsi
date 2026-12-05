@@ -7,7 +7,9 @@ from django.db.models import Exists, F, OuterRef, ProtectedError, Subquery
 from django.core.exceptions import ValidationError
 from django.utils import timezone
 from datetime import time, timedelta
+import hmac
 from uuid import NAMESPACE_URL, uuid5
+from . import cifra
 from .models import (
     Agenda, Atividade, Consulta, LoteAgenda, ObjetivoTerapeutico,
     ObservacaoConsulta, OutboxEvent, Paciente, RegistroAuditoria,
@@ -1005,3 +1007,117 @@ def atualizar_status_objetivo(*, profissional, tratamento_id, objetivo_id, statu
     return bool(tratamento.objetivos.filter(pk=objetivo_id, versao=versao).update(
         status=status, versao=F('versao') + 1,
     ))
+
+
+# ---------- US17: observações de consulta ----------
+
+ESCOPO_OBSERVACAO = 'registrar_observacao'
+
+
+class ConsultaIndisponivel(ValidationError):
+    """A consulta não existe ou não é deste profissional. A view responde 404."""
+
+
+class ConsultaNaoRealizada(ValidationError):
+    """Só consultas realizadas aceitam observações. A view responde 409."""
+
+    def __init__(self):
+        super().__init__(
+            'Só é possível registrar observações em consultas realizadas.'
+        )
+
+
+def _auditar_observacao(profissional, consulta, correlation_id):
+    """Grava quem incluiu observação em qual consulta. Nunca grava o texto."""
+    try:
+        RegistroAuditoria.objects.create(
+            profissional_id=profissional.pk,
+            entidade='consulta',
+            registro_id=consulta.pk,
+            acao=RegistroAuditoria.Acao.OBSERVACAO,
+            # Só os nomes dos campos gravados, sem valores.
+            campos=['tipo', 'observacao'],
+            correlation_id=correlation_id,
+        )
+    except DatabaseError as exc:
+        raise FalhaNaAuditoria from exc
+
+
+def _observacao_da_chave(profissional, chave, payload_hash):
+    registro = (
+        RequisicaoIdempotente.objects
+        .select_related('observacao')
+        .filter(profissional=profissional, escopo=ESCOPO_OBSERVACAO, chave=chave)
+        .first()
+    )
+    if registro is None:
+        return None
+    if not hmac.compare_digest(registro.payload_hash, payload_hash):
+        raise ChaveIdempotenciaReutilizada('Esta chave já foi usada com outros dados.')
+    return registro.observacao
+
+
+def registrar_observacao(
+    *, profissional, consulta_id, tipo, texto, correlation_id,
+    chave_idempotencia=None,
+):
+    """Inclui uma observação em consulta realizada. Devolve (observacao, criada).
+
+    A consulta é resolvida no escopo do profissional (RN01), bloqueada e tem o
+    status relido na mesma transação da gravação. A auditoria vai junto: se ela
+    falhar, a observação não é salva. `criada` é False quando a mesma
+    Idempotency-Key já havia registrado esta observação. A data de registro é
+    sempre a do servidor.
+    """
+    if tipo not in ObservacaoConsulta.Tipo.values:
+        raise ValidationError('Tipo de observação inválido.')
+    texto = _normalizado(texto)
+    if not texto or not texto.strip():
+        raise ValidationError('Informe o texto da observação.')
+
+    payload_hash = cifra.hash_idempotencia(consulta_id, tipo, texto)
+    if chave_idempotencia:
+        anterior = _observacao_da_chave(profissional, chave_idempotencia, payload_hash)
+        if anterior is not None:
+            return anterior, False
+
+    try:
+        with transaction.atomic():
+            registro = None
+            if chave_idempotencia:
+                # O índice único serializa envios simultâneos com a mesma chave.
+                registro = RequisicaoIdempotente.objects.create(
+                    profissional=profissional, escopo=ESCOPO_OBSERVACAO,
+                    chave=chave_idempotencia, payload_hash=payload_hash,
+                )
+
+            try:
+                consulta = Consulta.objects.select_for_update(of=('self',)).get(
+                    pk=consulta_id, paciente__profissional=profissional
+                )
+            except Consulta.DoesNotExist as exc:
+                raise ConsultaIndisponivel(
+                    'Consulta indisponível para este psicólogo.'
+                ) from exc
+            if consulta.status != Consulta.Status.REALIZADA:
+                raise ConsultaNaoRealizada
+
+            observacao = ObservacaoConsulta.objects.create(
+                consulta=consulta, tipo=tipo, observacao=texto,
+            )
+            _auditar_observacao(profissional, consulta, correlation_id)
+
+            if registro:
+                registro.observacao = observacao
+                registro.save(update_fields=['observacao'])
+            return observacao, True
+
+    except IntegrityError:
+        # Chave repetida em envios simultâneos: devolve o que o outro gravou.
+        if chave_idempotencia:
+            anterior = _observacao_da_chave(
+                profissional, chave_idempotencia, payload_hash
+            )
+            if anterior is not None:
+                return anterior, False
+        raise

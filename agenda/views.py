@@ -25,6 +25,9 @@ from django.views.decorators.http import require_POST
 from django.core.paginator import Paginator
 from django.utils import timezone
 from django.db.models import Exists, OuterRef
+from django.http import Http404
+from .forms import ObservacaoForm
+from .services import ConsultaIndisponivel, ConsultaNaoRealizada, registrar_observacao
 from urllib.parse import urlencode
 
 logger = logging.getLogger(__name__)
@@ -858,3 +861,77 @@ def remover_horarios(req):
     return render(req, 'remover_horarios.html', {
         'horarios': horarios_futuros(req.profissional),
     })
+
+
+def _falha_na_auditoria_da_observacao(req, consulta):
+    # Só ids e o tipo do erro: nada de traceback, que poderia carregar o texto.
+    logger.error(
+        'Falha ao auditar observação da consulta %s pelo profissional %s',
+        consulta.pk, req.profissional.pk,
+    )
+    return HttpResponse(
+        'Não foi possível registrar a auditoria. Nada foi alterado.',
+        status=503,
+        content_type='text/plain; charset=utf-8',
+    )
+
+
+@profissional_required
+def adicionar_observacao(req, consulta_id):
+    """GET mostra o formulário; POST inclui a observação (US17).
+
+    A consulta é resolvida no escopo do profissional da sessão: alheia ou
+    inexistente responde 404 igual.
+    """
+    consulta = get_object_or_404(
+        Consulta.objects.select_related('paciente').filter(
+            paciente__profissional=req.profissional
+        ),
+        pk=consulta_id,
+    )
+    ficha = reverse('fichaPaciente', args=[consulta.paciente_id])
+
+    if req.method != 'POST' and consulta.status != Consulta.Status.REALIZADA:
+        messages.error(req, str(ConsultaNaoRealizada().messages[0]))
+        return redirect(ficha)
+
+    chave = (
+        req.headers.get('Idempotency-Key')
+        or req.POST.get('chave_idempotencia')
+        or str(uuid4())
+    )[:255]
+    form = ObservacaoForm(req.POST if req.method == 'POST' else None)
+    status = 200
+
+    if req.method == 'POST' and form.is_valid():
+        try:
+            _, criada = registrar_observacao(
+                profissional=req.profissional,
+                consulta_id=consulta.pk,
+                tipo=form.cleaned_data['tipo'],
+                texto=form.cleaned_data['observacao'],
+                correlation_id=uuid4(),
+                chave_idempotencia=chave,
+            )
+        except ConsultaIndisponivel:
+            raise Http404
+        except ConsultaNaoRealizada as exc:
+            form.add_error(None, exc)
+            status = 409
+        except ChaveIdempotenciaReutilizada as exc:
+            form.add_error(None, exc)
+            status = 422
+        except ValidationError as exc:
+            form.add_error(None, exc)
+        except FalhaNaAuditoria:
+            return _falha_na_auditoria_da_observacao(req, consulta)
+        else:
+            if criada:
+                messages.success(req, 'Observação registrada.')
+            else:
+                messages.info(req, 'Esta observação já havia sido registrada.')
+            return redirect(ficha)
+
+    return render(req, 'observacao_form.html', {
+        'consulta': consulta, 'form': form, 'chave_idempotencia': chave,
+    }, status=status)

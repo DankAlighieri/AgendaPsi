@@ -366,6 +366,70 @@ O cancelamento entende `tentativas == 0` como "nada foi enviado". Se o
 processador chamar o Google antes de salvar a tentativa e cair, o evento ficará
 no Google sem que o cancelamento peça a exclusão.
 
+## Observações de consulta
+
+Na ficha do paciente, cada consulta **realizada** oferece **Adicionar
+observação** (`/consultas/<id>/observacoes/nova/`). O `GET` mostra o
+formulário; o `POST` inclui. A regra fica em
+`agenda.services.registrar_observacao`:
+
+- o tipo é **Problema relatado**, **Evolução** ou **Outro**; qualquer outro
+  valor é recusado com erro de validação, assim como texto vazio ou acima de
+  5000 caracteres;
+- a consulta é buscada só entre as do profissional da sessão: alheia ou
+  inexistente responde `404`, igual. Nenhuma URL ou formulário aceita
+  `profissional_id`;
+- a consulta é bloqueada e o status relido na mesma transação da gravação.
+  Consulta agendada ou cancelada é recusada com `409`;
+- a data de registro é a do servidor; o formulário não a aceita;
+- uma consulta pode ter várias observações;
+- só há inclusão. Edição e exclusão ficam fora desta versão, e o Admin mostra
+  as observações somente para leitura (sem o texto na listagem);
+- `ObservacaoConsulta.consulta` é `PROTECT`: apagar a consulta com observações
+  falha, e a exclusão do paciente já é bloqueada por elas (veja
+  [Exclusão e inativação de pacientes](#exclusão-e-inativação-de-pacientes)).
+
+**Auditoria.** Cada inclusão cria um `RegistroAuditoria` na mesma transação, com
+profissional, `entidade='consulta'`, id da consulta, ação `OBSERVACAO`, horário
+UTC e `correlation_id`. `campos` traz só os nomes (`tipo`, `observacao`), nunca o
+texto. Se a gravação da trilha falhar, a observação não é salva e a resposta é
+`503`. O log registra só os ids.
+
+**Idempotência.** O formulário envia uma `chave_idempotencia` oculta; clientes
+HTTP podem usar o cabeçalho `Idempotency-Key`. Reenviar a mesma chave com os
+mesmos dados não duplica a observação nem a auditoria e mostra "já havia sido
+registrada". A mesma chave com outros dados responde `422`. Uma falha não
+consome a chave. Em `RequisicaoIdempotente.payload_hash` fica um HMAC (com a
+chave clínica) de consulta, tipo e texto, não um hash simples do texto.
+
+**Cifra em repouso.** `ObservacaoConsulta.observacao` usa
+`agenda.cifra.TextoCifradoField` (Fernet): o texto é cifrado ao gravar e
+decifrado ao ler, por qualquer caminho do ORM (view, Admin, `create`,
+`bulk_create`, `update`). No banco fica `enc:v1:...`. Não é possível filtrar
+por esse campo.
+
+Defina `CLINICAL_ENCRYPTION_KEY`, uma chave **própria**, diferente da
+`TOKEN_ENCRYPTION_KEY`. Sem ela, gravar ou ler observações falha. Em
+`manage.py test` uma chave descartável é gerada sozinha.
+
+```powershell
+.\.venv\Scripts\python.exe -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+```
+
+Perder a chave torna os textos ilegíveis, e trocá-la sem listar a antiga também.
+Para girar a chave, informe as duas separadas por vírgula, com a nova primeiro;
+as observações antigas continuam abrindo e as novas usam a nova.
+
+**Observações anteriores à cifra.** O texto gravado antes da US17 continua
+legível, mas em texto puro. Depois de definir a chave e aplicar as migrações,
+cifre-o (pode ser repetido):
+
+```powershell
+python manage.py cifrar_observacoes
+```
+
+Faça cópia do banco antes: sem a chave, o texto cifrado não volta.
+
 ## Dados de teste
 
 ```powershell

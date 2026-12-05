@@ -11,6 +11,7 @@ https://docs.djangoproject.com/en/6.1/ref/settings/
 """
 
 import os
+import sys
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -30,6 +31,16 @@ GOOGLE_CLIENT_ID = os.environ.get('GOOGLE_CLIENT_ID')
 GOOGLE_CLIENT_SECRET = os.environ.get('GOOGLE_CLIENT_SECRET')
 GOOGLE_REDIRECT_URI = os.environ.get('GOOGLE_REDIRECT_URI')
 TOKEN_ENCRYPTION_KEY = os.environ.get('TOKEN_ENCRYPTION_KEY')
+
+
+# Chave (Fernet) dos dados clínicos em repouso, separada da dos tokens OAuth.
+# Sem ela o sistema não grava nem lê observações. Para girar a chave, liste
+# várias separadas por vírgula: a primeira cifra e todas decifram.
+CLINICAL_ENCRYPTION_KEY = os.environ.get('CLINICAL_ENCRYPTION_KEY')
+if not CLINICAL_ENCRYPTION_KEY and sys.argv[1:2] == ['test']:
+    # Só em `manage.py test`: chave descartável, o banco de teste some no fim.
+    from cryptography.fernet import Fernet
+    CLINICAL_ENCRYPTION_KEY = Fernet.generate_key().decode()
 
 
 # Quick-start development settings - unsuitable for production
