@@ -20,6 +20,11 @@ urlpatterns = [
         name='cancelamentoConsulta',
     ),
     path(
+        'consultas/<int:consulta_id>/realizar/',
+        views.realizacao_consulta,
+        name='realizacaoConsulta',
+    ),
+    path(
         'agenda/horarios/remover/',
         views.remover_horarios,
         name='removerHorarios',

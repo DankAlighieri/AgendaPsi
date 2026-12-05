@@ -56,6 +56,7 @@ from .services import (
     inativar_paciente,
     remarcar_consulta,
     remover_horario,
+    realizar_consulta,
 )
 
 
@@ -1865,6 +1866,39 @@ class AgendamentoConcorrenteTests(TransactionTestCase):
                 data_hora=self.horario.data_hora,
             ).exists())
 
+    def test_cancelamento_e_realizacao_concorrentes_tem_um_unico_vencedor(self):
+        paciente = Paciente.objects.create(
+            profissional=self.profissional,
+            nome='Paciente concorrente',
+            telefone='123',
+        )
+        consulta = agendar_consulta(
+            profissional=self.profissional,
+            paciente=paciente,
+            horario=self.horario,
+        )
+
+        resultados = executar_em_paralelo([
+            lambda: cancelar_consulta(
+                profissional=self.profissional, consulta_id=consulta.pk,
+            ),
+            lambda: realizar_consulta(
+                profissional=self.profissional, consulta_id=consulta.pk,
+            ),
+        ])
+
+        self.assertEqual(sum(resultado is True for resultado in resultados), 1)
+        self.assertEqual(
+            sum(isinstance(resultado, ValidationError) for resultado in resultados),
+            1,
+            resultados,
+        )
+        consulta.refresh_from_db()
+        self.assertIn(
+            consulta.status,
+            (Consulta.Status.CANCELADA, Consulta.Status.REALIZADA),
+        )
+
 class ListarPacientesTests(TestCase):
 
     def setUp(self):
@@ -2866,11 +2900,11 @@ class ConsultaFichaPacienteViewTests(TestCase):
         self.client.force_login(self.ana.user)
         self.url = reverse('fichaPaciente', args=[self.paciente.pk])
 
-    def criar_consulta(self, dias=0):
+    def criar_consulta(self, dias=0, status=Consulta.Status.REALIZADA):
         return Consulta.objects.create(
             paciente=self.paciente,
             data_hora=timezone.now() + timedelta(days=dias),
-            status=Consulta.Status.REALIZADA,
+            status=status,
         )
 
     def test_exige_login(self):
@@ -2935,6 +2969,133 @@ class ConsultaFichaPacienteViewTests(TestCase):
         self.assertContains(response, 'Reduzir ansiedade')
         self.assertContains(response, 'Dormir melhor')
         self.assertEqual(AcessoFichaPaciente.objects.count(), 1)
+
+    def test_realizacao_marca_consulta_e_repetir_nao_da_erro(self):
+        consulta = self.criar_consulta(status=Consulta.Status.AGENDADA)
+        url = reverse('realizacaoConsulta', args=[consulta.pk])
+
+        primeira_resposta = self.client.post(url)
+        segunda_resposta = self.client.post(url, follow=True)
+
+        self.assertRedirects(primeira_resposta, self.url)
+        self.assertContains(segunda_resposta, 'A consulta já está realizada.')
+        consulta.refresh_from_db()
+        self.assertEqual(consulta.status, Consulta.Status.REALIZADA)
+
+    def test_consulta_cancelada_nao_pode_ser_realizada(self):
+        consulta = self.criar_consulta(status=Consulta.Status.CANCELADA)
+
+        response = self.client.post(
+            reverse('realizacaoConsulta', args=[consulta.pk]),
+            follow=True,
+        )
+
+        self.assertContains(
+            response,
+            'Consultas canceladas não podem ser marcadas como realizadas.',
+        )
+        consulta.refresh_from_db()
+        self.assertEqual(consulta.status, Consulta.Status.CANCELADA)
+
+    def test_realizacao_rejeita_consulta_alheia_com_404(self):
+        consulta = Consulta.objects.create(
+            paciente=self.outro_paciente,
+            data_hora=timezone.now(),
+            status=Consulta.Status.AGENDADA,
+        )
+
+        response = self.client.post(
+            reverse('realizacaoConsulta', args=[consulta.pk])
+        )
+
+        self.assertEqual(response.status_code, 404)
+        consulta.refresh_from_db()
+        self.assertEqual(consulta.status, Consulta.Status.AGENDADA)
+
+    def test_realizacao_aceita_apenas_post(self):
+        consulta = self.criar_consulta(status=Consulta.Status.AGENDADA)
+
+        response = self.client.get(
+            reverse('realizacaoConsulta', args=[consulta.pk])
+        )
+
+        self.assertEqual(response.status_code, 405)
+        consulta.refresh_from_db()
+        self.assertEqual(consulta.status, Consulta.Status.AGENDADA)
+
+    def test_atividades_e_observacoes_so_podem_ser_registradas_apos_realizacao(self):
+        consulta = self.criar_consulta()
+        dados_atividade = {
+            'registro': 'atividade',
+            'consulta_id': consulta.pk,
+            'atividade': 'Exercício de respiração',
+        }
+        dados_observacao = {
+            'registro': 'observacao',
+            'consulta_id': consulta.pk,
+            'tipo': ObservacaoConsulta.Tipo.EVOLUCAO,
+            'observacao': 'Relatou melhora.',
+        }
+
+        atividade_response = self.client.post(self.url, dados_atividade)
+        observacao_response = self.client.post(self.url, dados_observacao)
+
+        self.assertRedirects(atividade_response, self.url)
+        self.assertRedirects(observacao_response, self.url)
+        self.assertTrue(Atividade.objects.filter(
+            consulta=consulta,
+            atividade='Exercício de respiração',
+        ).exists())
+        self.assertTrue(ObservacaoConsulta.objects.filter(
+            consulta=consulta,
+            tipo=ObservacaoConsulta.Tipo.EVOLUCAO,
+            observacao='Relatou melhora.',
+        ).exists())
+
+    def test_registro_clinico_e_bloqueado_em_consulta_nao_realizada(self):
+        for status in (Consulta.Status.AGENDADA, Consulta.Status.CANCELADA):
+            with self.subTest(status=status):
+                consulta = self.criar_consulta(status=status)
+                response = self.client.post(self.url, {
+                    'registro': 'atividade',
+                    'consulta_id': consulta.pk,
+                    'atividade': 'Não deve ser salvo',
+                }, follow=True)
+
+                self.assertContains(
+                    response,
+                    'Só consultas realizadas podem receber registros clínicos.',
+                )
+                self.assertFalse(Atividade.objects.filter(
+                    consulta=consulta,
+                ).exists())
+
+    def test_ficha_nao_aceita_registro_de_consulta_de_outro_paciente(self):
+        consulta = Consulta.objects.create(
+            paciente=self.outro_paciente,
+            data_hora=timezone.now(),
+            status=Consulta.Status.REALIZADA,
+        )
+
+        response = self.client.post(self.url, {
+            'registro': 'atividade',
+            'consulta_id': consulta.pk,
+            'atividade': 'Registro indevido',
+        })
+
+        self.assertEqual(response.status_code, 404)
+        self.assertFalse(Atividade.objects.filter(consulta=consulta).exists())
+
+    def test_ficha_exibe_formularios_de_registro_apenas_para_consulta_realizada(self):
+        realizada = self.criar_consulta()
+        self.criar_consulta(status=Consulta.Status.AGENDADA)
+
+        response = self.client.get(self.url)
+
+        self.assertContains(response, f'value="{realizada.pk}"')
+        self.assertContains(response, 'Salvar atividade')
+        self.assertContains(response, 'Salvar observação')
+        self.assertEqual(len(response.context['registros_consultas']), 2)
 
     def test_historicos_longos_sao_paginados(self):
         for indice in range(12):

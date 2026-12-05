@@ -75,7 +75,8 @@
 <section>
     <h2>Histórico de consultas</h2>
     {% if consultas_pagina.object_list %}
-        {% for consulta in consultas_pagina %}
+        {% for registro in registros_consultas %}
+            {% with consulta=registro.consulta %}
             <article>
                 <h3>{{ consulta.data_hora|naturalday:"d/m/Y" }} às {{ consulta.data_hora|date:"H:i" }} — {{ consulta.get_status_display }}</h3>
 
@@ -108,10 +109,30 @@
                         <p>Nenhuma observação registrada.</p>
                     {% endif %}
                 {% endwith %}
+f
                 {% if consulta.status == 'REALIZADA' %}
-                    <p><a href="{% url 'adicionarObservacao' consulta.pk %}">Adicionar observação</a></p>
+                    <h4>Registrar atividade</h4>
+                    <form method="post" action="{% url 'fichaPaciente' paciente.pk %}">
+                        {% csrf_token %}
+                        <input type="hidden" name="registro" value="atividade">
+                        <input type="hidden" name="consulta_id" value="{{ consulta.pk }}">
+                        <input type="hidden" name="consultas_page" value="{{ consultas_pagina.number }}">
+                        {{ registro.atividade_form.as_p }}
+                        <button type="submit">Salvar atividade</button>
+                    </form>
+
+                    <h4>Registrar observação</h4>
+                    <form method="post" action="{% url 'fichaPaciente' paciente.pk %}">
+                        {% csrf_token %}
+                        <input type="hidden" name="registro" value="observacao">
+                        <input type="hidden" name="consulta_id" value="{{ consulta.pk }}">
+                        <input type="hidden" name="consultas_page" value="{{ consultas_pagina.number }}">
+                        {{ registro.observacao_form.as_p }}
+                        <button type="submit">Salvar observação</button>
+                    </form>
                 {% endif %}
             </article>
+            {% endwith %}
         {% endfor %}
 
         {% if consultas_pagina.has_other_pages %}

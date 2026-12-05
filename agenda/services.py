@@ -434,49 +434,119 @@ def _encerrar_eventos_google(consulta, *, versao):
     return True
 
 
+def _transicionar_consulta_agendada(consulta, *, destino, **campos):
+    """Aplica uma única transição concorrente a partir de AGENDADA."""
+    destinos = Consulta.Status
+    if destino not in (destinos.CANCELADA, destinos.REALIZADA):
+        raise ValueError('Transição de consulta não permitida.')
+
+    if consulta.status == destino:
+        return False
+    if consulta.status != destinos.AGENDADA:
+        if destino == destinos.REALIZADA:
+            raise ValidationError(
+                'Consultas canceladas não podem ser marcadas como realizadas.'
+            )
+        raise ValidationError('Consultas realizadas não podem ser canceladas.')
+
+    atualizadas = Consulta.objects.filter(
+        pk=consulta.pk, status=destinos.AGENDADA,
+    ).update(status=destino, **campos)
+    if not atualizadas:
+        consulta.refresh_from_db()
+        if consulta.status == destino:
+            return False
+        if consulta.status != destinos.AGENDADA:
+            if destino == destinos.REALIZADA:
+                raise ValidationError(
+                    'Consultas canceladas não podem ser marcadas como realizadas.'
+                )
+            raise ValidationError('Consultas realizadas não podem ser canceladas.')
+        raise ValidationError('A consulta não pôde ser atualizada.')
+
+    consulta.refresh_from_db()
+    return True
+
+
+def _consulta_do_profissional_bloqueada(profissional, consulta_id):
+    try:
+        return Consulta.objects.select_for_update(of=('self',)).get(
+            pk=consulta_id, paciente__profissional=profissional,
+        )
+    except Consulta.DoesNotExist as exc:
+        raise ValidationError(
+            'Consulta indisponível para este psicólogo.'
+        ) from exc
+
+
+def realizar_consulta(*, profissional, consulta_id):
+    """Marca como realizada; repetir a transição é idempotente."""
+    with transaction.atomic():
+        consulta = _consulta_do_profissional_bloqueada(
+            profissional, consulta_id
+        )
+        return _transicionar_consulta_agendada(
+            consulta, destino=Consulta.Status.REALIZADA,
+        )
+
+
+def registrar_atividade_consulta(*, profissional, consulta_id, atividade):
+    with transaction.atomic():
+        consulta = _consulta_do_profissional_bloqueada(
+            profissional, consulta_id
+        )
+        if consulta.status != Consulta.Status.REALIZADA:
+            raise ValidationError(
+                'Só consultas realizadas podem receber registros clínicos.'
+            )
+        return Atividade.objects.create(
+            consulta=consulta, atividade=atividade,
+        )
+
+
+def registrar_observacao_consulta(
+    *, profissional, consulta_id, tipo, observacao,
+):
+    with transaction.atomic():
+        consulta = _consulta_do_profissional_bloqueada(
+            profissional, consulta_id
+        )
+        if consulta.status != Consulta.Status.REALIZADA:
+            raise ValidationError(
+                'Só consultas realizadas podem receber registros clínicos.'
+            )
+        return ObservacaoConsulta.objects.create(
+            consulta=consulta, tipo=tipo, observacao=observacao,
+        )
+
+
 def cancelar_consulta(*, profissional, consulta_id):
     """Cancela a consulta, liberando o horário, e ajusta a outbox.
 
     Devolve False se ela já estava cancelada. A consulta nunca é apagada.
     """
-    try:
-        with transaction.atomic():
-            # a consulta é resolvida no escopo do profissional
-            consulta = Consulta.objects.select_for_update(of=('self',)).get(
-                pk=consulta_id, paciente__profissional=profissional
-            )
-            if consulta.status == Consulta.Status.CANCELADA:
-                return False
+    with transaction.atomic():
+        consulta = _consulta_do_profissional_bloqueada(
+            profissional, consulta_id
+        )
+        cancelou = _transicionar_consulta_agendada(
+            consulta,
+            destino=Consulta.Status.CANCELADA,
+            versao=F('versao') + 1,
+            agenda=None,
+        )
+        if not cancelou:
+            return False
 
-            # O filtro por status vale mesmo sem SELECT ... FOR UPDATE
-            atualizadas = Consulta.objects.filter(
-                pk=consulta.pk, status=Consulta.Status.AGENDADA,
-            ).update(
-                status=Consulta.Status.CANCELADA,
-                versao=F('versao') + 1,
-                agenda=None,
+        excluir = _encerrar_eventos_google(consulta, versao=consulta.versao)
+        sincronizacao = Consulta.SyncStatusGoogleCalendar
+        Consulta.objects.filter(pk=consulta.pk).update(
+            google_sync_status=(
+                sincronizacao.PENDENTE if excluir
+                else sincronizacao.SINCRONIZADO
             )
-            if not atualizadas:
-                consulta.refresh_from_db()
-                if consulta.status == Consulta.Status.CANCELADA:
-                    return False
-                raise ValidationError(
-                    'A consulta não está agendada para ser cancelada.'
-                )
-            consulta.refresh_from_db()
-
-            excluir = _encerrar_eventos_google(consulta, versao=consulta.versao)
-            sincronizacao = Consulta.SyncStatusGoogleCalendar
-            Consulta.objects.filter(pk=consulta.pk).update(
-                google_sync_status=(
-                    sincronizacao.PENDENTE if excluir
-                    else sincronizacao.SINCRONIZADO
-                )
-            )
-            return True
-
-    except Consulta.DoesNotExist as exc:
-        raise ValidationError('Consulta indisponível para este psicólogo.') from exc
+        )
+        return True
 
 
 def _data_hora_local(data, hora):

@@ -9,7 +9,12 @@ from .models import AcessoFichaPaciente, Agenda, Consulta, Tratamento, Paciente
 from .services import agendar_consulta, criar_horario_individual, criar_horarios_lote, horarios_futuros, intervalo_semana, intervalo_mes, intervalo_periodo, consultas_do_profissional, agrupar_por_dia, ChaveIdempotenciaReutilizada, ConflitoAgendamento, agendamento_ja_processado, remarcar_consulta, ConsultaDesatualizada, cancelar_consulta
 from .services import PacienteComRegistrosClinicos, excluir_paciente, inativar_paciente, registros_clinicos
 from .services import HorarioComConsulta, remover_horario as remover_horario_service
+from .services import (
+    realizar_consulta, registrar_atividade_consulta,
+    registrar_observacao_consulta,
+)
 from .forms import TratamentoFormEdicao, VersaoForm
+from .forms import AtividadeConsultaForm, ObservacaoConsultaForm
 from .services import FalhaNaAuditoria, TratamentoDesatualizado, TratamentoEncerrado, atualizar_status_objetivo, atualizar_tratamento, cadastrar_objetivo, encerrar_tratamento
 from .decorators import profissional_required
 from django.core.exceptions import ValidationError
@@ -447,6 +452,52 @@ def ficha_paciente(req, paciente_id):
             content_type="text/plain",
         )
 
+    consulta_form_id = None
+    atividade_form_enviado = None
+    observacao_form_enviado = None
+    if req.method == "POST":
+        tipo_registro = req.POST.get("registro")
+        if tipo_registro not in {"atividade", "observacao"}:
+            return HttpResponseBadRequest("Tipo de registro inválido.")
+
+        consulta = get_object_or_404(
+            Consulta.objects.filter(
+                paciente__profissional=req.profissional,
+                paciente=paciente,
+            ),
+            pk=req.POST.get("consulta_id"),
+        )
+        consulta_form_id = consulta.pk
+
+        if tipo_registro == "atividade":
+            atividade_form_enviado = AtividadeConsultaForm(req.POST)
+            if atividade_form_enviado.is_valid():
+                try:
+                    registrar_atividade_consulta(
+                        profissional=req.profissional,
+                        consulta_id=consulta.pk,
+                        atividade=atividade_form_enviado.cleaned_data["atividade"],
+                    )
+                except ValidationError as exc:
+                    messages.info(req, exc.messages[0])
+                    return redirect("fichaPaciente", paciente_id=paciente.pk)
+                messages.success(req, "Atividade registrada.")
+                return redirect("fichaPaciente", paciente_id=paciente.pk)
+        else:
+            observacao_form_enviado = ObservacaoConsultaForm(req.POST)
+            if observacao_form_enviado.is_valid():
+                try:
+                    registrar_observacao_consulta(
+                        profissional=req.profissional,
+                        consulta_id=consulta.pk,
+                        **observacao_form_enviado.cleaned_data,
+                    )
+                except ValidationError as exc:
+                    messages.info(req, exc.messages[0])
+                    return redirect("fichaPaciente", paciente_id=paciente.pk)
+                messages.success(req, "Observação registrada.")
+                return redirect("fichaPaciente", paciente_id=paciente.pk)
+
     consultas = (
         Consulta.objects.filter(paciente=paciente)
         .select_related("agenda")
@@ -454,8 +505,28 @@ def ficha_paciente(req, paciente_id):
         .order_by("-data_hora", "-pk")
     )
     consultas_pagina = Paginator(consultas, 10).get_page(
-        req.GET.get("consultas_page")
+        req.GET.get("consultas_page", req.POST.get("consultas_page"))
     )
+    registros_consultas = []
+    for consulta in consultas_pagina:
+        atividade_form = None
+        observacao_form = None
+        if consulta.status == Consulta.Status.REALIZADA:
+            atividade_form = (
+                atividade_form_enviado
+                if consulta.pk == consulta_form_id and atividade_form_enviado
+                else AtividadeConsultaForm()
+            )
+            observacao_form = (
+                observacao_form_enviado
+                if consulta.pk == consulta_form_id and observacao_form_enviado
+                else ObservacaoConsultaForm()
+            )
+        registros_consultas.append({
+            "consulta": consulta,
+            "atividade_form": atividade_form,
+            "observacao_form": observacao_form,
+        })
 
     tratamentos = (
         Tratamento.objects.filter(paciente=paciente)
@@ -469,6 +540,7 @@ def ficha_paciente(req, paciente_id):
     return render(req, "ficha_paciente.html", {
         "paciente": paciente,
         "consultas_pagina": consultas_pagina,
+        "registros_consultas": registros_consultas,
         "tratamentos_pagina": tratamentos_pagina,
     })
 
@@ -659,6 +731,34 @@ def cancelamento_consulta(req, consulta_id):
     except ValueError:
         return redirect(destino)
     return redirect(f"{destino}?semana={semana.isoformat()}")
+
+
+@profissional_required
+@require_POST
+def realizacao_consulta(req, consulta_id):
+    consulta = get_object_or_404(
+        Consulta,
+        pk=consulta_id,
+        paciente__profissional=req.profissional,
+    )
+    try:
+        realizou = realizar_consulta(
+            profissional=req.profissional, consulta_id=consulta.pk
+        )
+    except ValidationError as exc:
+        messages.info(req, exc.messages[0])
+        destino = reverse("agendaProfissional")
+        try:
+            semana = date.fromisoformat(req.POST.get("semana", ""))
+        except ValueError:
+            return redirect(destino)
+        return redirect(f"{destino}?semana={semana.isoformat()}")
+
+    if realizou:
+        messages.success(req, "Consulta marcada como realizada.")
+    else:
+        messages.info(req, "A consulta já está realizada.")
+    return redirect("fichaPaciente", paciente_id=consulta.paciente_id)
 
 
 @profissional_required
