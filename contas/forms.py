@@ -140,17 +140,12 @@ class RecuperacaoSenhaForm(PasswordResetForm):
     """Pedido de redefinição de senha (US25)."""
 
     def get_users(self, email):
-        # Inclui contas sem senha utilizável (D3) e só usuários com
-        # profissional (D4): o superusuário do Admin não é recuperado aqui.
         return get_user_model()._default_manager.filter(
             email__iexact=email, is_active=True, profissional__isnull=False,
         )
 
     def send_mail(self, subject_template_name, email_template_name, context,
                   from_email, to_email, html_email_template_name=None):
-        # Reescrito para que a falha não vá ao log com destinatário, token ou
-        # traceback (o padrão do Django usa logger.exception). D6: a resposta
-        # continua a mesma mensagem genérica.
         assunto = ''.join(
             loader.render_to_string(subject_template_name, context).splitlines()
         )
