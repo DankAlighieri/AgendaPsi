@@ -4,7 +4,10 @@ from django import forms
 from django.utils import timezone
 from .models import Agenda, Paciente, Tratamento, ObjetivoTerapeutico
 from .services import MAX_SEMANAS_LOTE, horarios_futuros
-from .models import Agenda, Consulta, Paciente, Tratamento, ObjetivoTerapeutico
+from .models import (
+    Agenda, Atividade, Consulta, ObservacaoConsulta, Paciente,
+    Tratamento, ObjetivoTerapeutico,
+)
 
 def validar_periodo(form, cleaned):
     data_inicio = cleaned.get("data_inicio")
@@ -347,6 +350,29 @@ class RemarcacaoForm(forms.Form):
         self.fields['agenda'].error_messages['invalid_choice'] = (
             'Este horário não está disponível. Escolha outro horário da lista.'
         )
+
+
+class AtividadeConsultaForm(forms.ModelForm):
+    class Meta:
+        model = Atividade
+        fields = ['atividade']
+        labels = {'atividade': 'Atividade realizada'}
+        widgets = {
+            'atividade': forms.Textarea(attrs={'rows': 3}),
+        }
+
+
+class ObservacaoConsultaForm(forms.ModelForm):
+    class Meta:
+        model = ObservacaoConsulta
+        fields = ['tipo', 'observacao']
+        labels = {
+            'tipo': 'Tipo de observação',
+            'observacao': 'Observação clínica',
+        }
+        widgets = {
+            'observacao': forms.Textarea(attrs={'rows': 3}),
+        }
 
 
 class HorarioIndividualForm(forms.Form):
