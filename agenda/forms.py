@@ -4,6 +4,8 @@ from django import forms
 from django.utils import timezone
 from .models import Agenda, Paciente, Tratamento, ObjetivoTerapeutico
 from .services import MAX_SEMANAS_LOTE, horarios_futuros
+from .models import Agenda, Consulta, Paciente, Tratamento, ObjetivoTerapeutico
+
 def validar_periodo(form, cleaned):
     data_inicio = cleaned.get("data_inicio")
     data_fim_prevista = cleaned.get("data_fim_prevista")
@@ -391,3 +393,39 @@ class HorariosLoteForm(forms.Form):
     chave_idempotencia = forms.UUIDField(
         widget=forms.HiddenInput,
     )
+    
+class AgendaFiltroForm(forms.Form):
+    """Filtros GET da agenda. O profissional vem da sessão, nunca do GET."""
+
+    status = forms.ChoiceField(
+        label='Status', required=False,
+        choices=[('', 'Todos')] + list(Consulta.Status.choices),
+    )
+    paciente = forms.ModelChoiceField(
+        label='Paciente', required=False,
+        queryset=Paciente.objects.none(), empty_label='Todos',
+    )
+    de = forms.DateField(
+        label='De', required=False,
+        widget=forms.DateInput(attrs={'type': 'date'}),
+    )
+    ate = forms.DateField(
+        label='Até', required=False,
+        widget=forms.DateInput(attrs={'type': 'date'}),
+    )
+
+    def __init__(self, *args, profissional, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Inclui inativos: o histórico deve continuar consultável.
+        self.fields['paciente'].queryset = profissional.pacientes.order_by(
+            'nome', 'pk'
+        )
+
+    def clean(self):
+        cleaned = super().clean()
+        de, ate = cleaned.get('de'), cleaned.get('ate')
+        if de and ate and ate < de:
+            self.add_error(
+                'ate', 'A data final não pode ser anterior à data inicial.'
+            )
+        return cleaned
