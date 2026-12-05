@@ -12,8 +12,8 @@ from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.core.management import call_command
 from django.db import DatabaseError, IntegrityError, connection, transaction
-from django.forms.models import modelform_factory
-from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature,Client
+from django.db.models import ProtectedError
+from django.test import Client, TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.urls import reverse
 from django.utils import timezone
 
@@ -21,14 +21,17 @@ from .forms import (
     ConsultaForm,
     HorariosLoteForm,
     PacienteFormCadastro,
-    ProfissionalFormCadastro,
-    ProfissionalFormUpdate,
+    PacienteFormUpdate,
     TratamentoFormCadastro,
 )
 from .models import (
     AcessoFichaPaciente,
     Agenda,
+    Atividade,
     Consulta,
+    HorarioRemovido,
+    ObjetivoTerapeutico,
+    ObservacaoConsulta,
     OutboxEvent,
     Paciente,
     Profissional,
@@ -39,32 +42,22 @@ from .services import (
     MAX_SEMANAS_LOTE,
     ChaveIdempotenciaReutilizada,
     ConflitoAgendamento,
+    ConsultaDesatualizada,
+    HorarioComConsulta,
+    PacienteComRegistrosClinicos,
     agendar_consulta,
+    cancelar_consulta,
     criar_horario_individual,
     criar_horarios_lote,
+    excluir_paciente,
     google_event_id_para,
+    horarios_futuros,
     horarios_padrao,
+    inativar_paciente,
+    remarcar_consulta,
+    remover_horario,
+    realizar_consulta,
 )
-from .models import Profissional, Paciente
-from .forms import (
-    ConsultaForm,
-    PacienteFormCadastro,
-    PacienteFormUpdate,
-    ProfissionalFormCadastro,
-    ProfissionalFormUpdate,
-    TratamentoFormCadastro
-)
-from .models import Agenda, Consulta, ObjetivoTerapeutico, Paciente, Profissional, Tratamento
-from .services import agendar_consulta, horarios_futuros, horarios_padrao
-from .services import ConsultaDesatualizada, cancelar_consulta, remarcar_consulta
-from agenda.models import Paciente
-from agenda.views import cadastroPaciente
-from django.db.models import ProtectedError
-import re
-from django.core import mail
-from .models import CadastroPendente
-from .models import Atividade, ObservacaoConsulta
-from .services import PacienteComRegistrosClinicos, excluir_paciente, inativar_paciente
 
 
 SENHA_TESTE = 'Zx9!kLmQ2#vT'
@@ -535,14 +528,21 @@ class AgendamentoTests(TestCase):
 
     def test_cancelamento_libera_horario(self):
         consulta = self.reservar()
-        consulta.status = Consulta.Status.CANCELADA
-        consulta.save()
+        data_hora = consulta.data_hora
+        self.assertTrue(cancelar_consulta(
+            profissional=self.profissional,
+            consulta_id=consulta.pk,
+        ))
+        consulta.refresh_from_db()
+        self.assertIsNone(consulta.agenda_id)
+        self.assertEqual(consulta.data_hora, data_hora)
         self.assertFalse(self.horario.ocupado)
         self.reservar()
         self.assertEqual(Consulta.objects.count(), 2)
 
     def test_view_cancela_consulta_e_libera_horario(self):
         consulta = self.reservar()
+        data_hora = consulta.data_hora
 
         response = self.client.post(
             reverse('cancelamentoConsulta', args=[consulta.pk])
@@ -551,10 +551,116 @@ class AgendamentoTests(TestCase):
         self.assertRedirects(response, reverse('agendaProfissional'))
         consulta.refresh_from_db()
         self.assertEqual(consulta.status, Consulta.Status.CANCELADA)
+        self.assertIsNone(consulta.agenda_id)
+        self.assertEqual(consulta.data_hora, data_hora)
         self.assertFalse(self.horario.ocupado)
 
         self.reservar()
         self.assertEqual(Consulta.objects.count(), 2)
+
+    def test_remover_horario_livre_registra_supressao_da_grade(self):
+        data_hora = self.horario.data_hora
+
+        remover_horario(
+            profissional=self.profissional,
+            horario_id=self.horario.pk,
+        )
+
+        self.assertFalse(Agenda.objects.filter(pk=self.horario.pk).exists())
+        self.assertTrue(HorarioRemovido.objects.filter(
+            profissional=self.profissional,
+            data_hora=data_hora,
+        ).exists())
+        self.assertFalse(
+            horarios_futuros(self.profissional).filter(data_hora=data_hora).exists()
+        )
+
+    def test_remover_horario_vinculado_e_bloqueado(self):
+        consulta = self.reservar()
+
+        with self.assertRaises(HorarioComConsulta):
+            remover_horario(
+                profissional=self.profissional,
+                horario_id=self.horario.pk,
+            )
+
+        self.assertTrue(Agenda.objects.filter(pk=self.horario.pk).exists())
+        self.assertEqual(consulta.agenda_id, self.horario.pk)
+        self.assertFalse(HorarioRemovido.objects.exists())
+
+    def test_cancelar_consulta_preserva_data_e_permite_remover_horario(self):
+        consulta = self.reservar()
+        data_hora = consulta.data_hora
+
+        cancelar_consulta(
+            profissional=self.profissional,
+            consulta_id=consulta.pk,
+        )
+        consulta.refresh_from_db()
+
+        self.assertEqual(consulta.status, Consulta.Status.CANCELADA)
+        self.assertIsNone(consulta.agenda_id)
+        self.assertEqual(consulta.data_hora, data_hora)
+
+        remover_horario(
+            profissional=self.profissional,
+            horario_id=self.horario.pk,
+        )
+        self.assertFalse(Agenda.objects.filter(pk=self.horario.pk).exists())
+
+    def test_view_nao_remove_horario_de_outro_profissional(self):
+        horario_outro = Agenda.objects.create(
+            profissional=self.outro,
+            data_hora=self.horario.data_hora,
+        )
+
+        response = self.client.post(
+            reverse('removerHorario', args=[horario_outro.pk])
+        )
+
+        self.assertEqual(response.status_code, 404)
+        self.assertTrue(Agenda.objects.filter(pk=horario_outro.pk).exists())
+
+    def test_pagina_propria_lista_horarios_para_remocao(self):
+        response = self.client.get(reverse('removerHorarios'))
+        action_url = reverse('removerHorario', args=[self.horario.pk])
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, '<h1>Remover horário na agenda</h1>', html=True)
+        self.assertContains(response, f'action="{action_url}"')
+        self.assertContains(response, 'href="%s"' % reverse('removerHorarios'))
+
+        cadastro_response = self.client.get(reverse('gerenciarHorarios'))
+        self.assertNotContains(cadastro_response, f'action="{action_url}"')
+
+    def test_view_remocao_redireciona_para_pagina_propria(self):
+        response = self.client.post(
+            reverse('removerHorario', args=[self.horario.pk])
+        )
+
+        self.assertRedirects(response, reverse('removerHorarios'))
+        self.assertFalse(Agenda.objects.filter(pk=self.horario.pk).exists())
+
+    def test_view_remocao_aceita_apenas_post(self):
+        response = self.client.get(
+            reverse('removerHorario', args=[self.horario.pk])
+        )
+
+        self.assertEqual(response.status_code, 405)
+        self.assertTrue(Agenda.objects.filter(pk=self.horario.pk).exists())
+
+    def test_view_traduz_protected_error_em_mensagem(self):
+        with patch(
+            'agenda.views.remover_horario_service',
+            side_effect=ProtectedError('protected', []),
+        ):
+            response = self.client.post(
+                reverse('removerHorario', args=[self.horario.pk]),
+                follow=True,
+            )
+
+        self.assertContains(response, 'Cancele ou remarque a consulta')
+        self.assertTrue(Agenda.objects.filter(pk=self.horario.pk).exists())
 
     def test_view_cancelar_consulta_repetidamente_e_idempotente(self):
         consulta = self.reservar()
@@ -1076,300 +1182,6 @@ def criar_profissionais_com_sessao(client):
     return profissional_a, profissional_b
 
 
-class CadastroProfissionalTests(TestCase):
-    def dados(self, **extras):
-        return {
-            'nome': 'Carla Souza', 'email': 'carla@example.com',
-            'telefone': '87999999999', 'crp': '02/12345',
-            'senha': SENHA_TESTE, 'confirmarSenha': SENHA_TESTE, **extras,
-        }
-
-    def concluir(self, response):
-        """Informa o código recebido por e-mail e conclui o cadastro."""
-        self.assertRedirects(response, reverse('confirmarCadastro'))
-        return self.client.post(
-            reverse('confirmarCadastro'), {'codigo': codigo_enviado()},
-        )
-
-    def test_cadastro_valido_cria_usuario_e_normaliza_crp(self):
-        response = self.concluir(
-            self.client.post(reverse('cadastroProfissional'), self.dados())
-        )
-        self.assertRedirects(response, reverse('login'))
-        profissional = Profissional.objects.get()
-        self.assertEqual(profissional.crp, '0212345')
-        self.assertEqual(profissional.user.username, 'carla@example.com')
-
-    def test_cadastro_remove_todos_os_caracteres_que_nao_sao_digitos(self):
-        response = self.client.post(
-            reverse('cadastroProfissional'),
-            self.dados(crp='0A2 / 1B2345'),
-        )
-        self.assertRedirects(self.concluir(response), reverse('login'))
-        self.assertEqual(Profissional.objects.get().crp, '0212345')
-
-    def test_crp_aceita_limites_de_registro_e_qualquer_regiao_com_dois_digitos(self):
-        for crp, esperado in (('00/1234', '001234'), ('99/123456', '99123456')):
-            with self.subTest(crp=crp):
-                form = ProfissionalFormCadastro(self.dados(crp=crp))
-                self.assertTrue(form.is_valid(), form.errors)
-                self.assertEqual(form.cleaned_data['crp'], esperado)
-
-    def test_botao_tem_texto(self):
-        self.assertContains(self.client.get(reverse('cadastroProfissional')), '>Cadastrar</button>')
-
-    def test_crp_invalido(self):
-        for crp in ('abc', '02/abc45', '02/123', '02/1234567', '///'):
-            with self.subTest(crp=crp):
-                form = ProfissionalFormCadastro(self.dados(crp=crp))
-                self.assertFalse(form.is_valid())
-                self.assertIn('crp', form.errors)
-
-    def test_mensagem_de_crp_invalido_e_exibida_no_cadastro(self):
-        response = self.client.post(
-            reverse('cadastroProfissional'),
-            self.dados(crp='02/123'),
-        )
-        self.assertContains(
-            response,
-            'Informe um CRP válido: região (2 dígitos) e registro (4 a 6 dígitos).',
-        )
-
-    def test_formulario_de_modelo_rejeita_crp_forado_formato(self):
-        FormularioProfissional = modelform_factory(Profissional, fields=('crp',))
-        form = FormularioProfissional(data={'crp': 'abc'})
-        self.assertFalse(form.is_valid())
-        self.assertIn('crp', form.errors)
-
-    def test_senha_diferente_fraca_ou_igual_ao_email(self):
-        casos = (
-            ({'confirmarSenha': 'outra'}, 'confirmarSenha'),
-            ({'senha': '123', 'confirmarSenha': '123'}, 'senha'),
-            ({'senha': 'carla@example.com', 'confirmarSenha': 'carla@example.com'}, 'senha'),
-        )
-        for extras, campo in casos:
-            with self.subTest(extras=extras):
-                form = ProfissionalFormCadastro(self.dados(**extras))
-                self.assertFalse(form.is_valid())
-                self.assertIn(campo, form.errors)
-
-    def test_email_e_crp_duplicados_indicam_o_campo(self):
-        criar_profissional('carla', '0212345')
-        form = ProfissionalFormCadastro(self.dados(email='CARLA@example.com', crp='02-12345'))
-        self.assertFalse(form.is_valid())
-        self.assertIn('email', form.errors)
-        self.assertIn('crp', form.errors)
-
-    def test_crp_ocupado_antes_da_confirmacao_nao_deixa_usuario_orfao(self):
-        response = self.client.post(reverse('cadastroProfissional'), self.dados())
-        criar_profissional('outra', '0212345')
-
-        response = self.concluir(response)
-
-        self.assertRedirects(response, reverse('cadastroProfissional'))
-        self.assertFalse(get_user_model().objects.filter(username='carla@example.com').exists())
-
-
-def codigo_enviado():
-    """Código de seis dígitos do último e-mail na caixa de saída dos testes."""
-    return re.search(r'\b[0-9]{6}\b', mail.outbox[-1].body).group()
-
-
-class ConfirmacaoDeEmailTests(TestCase):
-    def dados(self, **extras):
-        return {
-            'nome': 'Carla Souza', 'email': 'carla@example.com',
-            'telefone': '87999999999', 'crp': '02/12345',
-            'senha': SENHA_TESTE, 'confirmarSenha': SENHA_TESTE, **extras,
-        }
-
-    def cadastrar(self, client=None, **extras):
-        return (client or self.client).post(
-            reverse('cadastroProfissional'), self.dados(**extras),
-        )
-
-    def confirmar(self, codigo, client=None):
-        return (client or self.client).post(
-            reverse('confirmarCadastro'), {'codigo': codigo},
-        )
-
-    def reenviar(self):
-        return self.client.post(reverse('reenviarCodigo'), follow=True)
-
-    def envelhecer(self, **campos):
-        """Recua os horários dos cadastros pendentes."""
-        for cadastro in CadastroPendente.objects.all():
-            CadastroPendente.objects.filter(pk=cadastro.pk).update(**{
-                campo: getattr(cadastro, campo) - intervalo
-                for campo, intervalo in campos.items()
-            })
-
-    def codigo_errado(self):
-        return '000000' if codigo_enviado() != '000000' else '111111'
-
-    def assert_sem_conta(self):
-        self.assertFalse(Profissional.objects.exists())
-        self.assertFalse(get_user_model().objects.exists())
-
-    def test_enviar_o_formulario_manda_o_codigo_sem_criar_a_conta(self):
-        response = self.cadastrar()
-
-        self.assertRedirects(response, reverse('confirmarCadastro'))
-        self.assertEqual(len(mail.outbox), 1)
-        self.assertEqual(mail.outbox[0].to, ['carla@example.com'])
-        self.assert_sem_conta()
-        pendente = CadastroPendente.objects.get()
-        self.assertNotIn(SENHA_TESTE, pendente.senha_hash)
-        self.assertNotEqual(pendente.codigo_hash, codigo_enviado())
-        self.assertNotIn(SENHA_TESTE, mail.outbox[0].body)
-
-    def test_tela_de_confirmacao_mostra_o_email_e_o_campo(self):
-        self.cadastrar()
-
-        response = self.client.get(reverse('confirmarCadastro'))
-
-        self.assertContains(response, 'carla@example.com')
-        self.assertContains(response, 'name="codigo"')
-
-    def test_codigo_correto_cria_a_conta_e_permite_o_login(self):
-        self.cadastrar()
-
-        response = self.confirmar(codigo_enviado())
-
-        self.assertRedirects(response, reverse('login'))
-        self.assertEqual(Profissional.objects.get().telefone, '87999999999')
-        self.assertFalse(CadastroPendente.objects.exists())
-        self.assertTrue(self.client.login(
-            username='carla@example.com', password=SENHA_TESTE,
-        ))
-
-    def test_codigo_errado_ou_mal_formado_nao_cria_a_conta(self):
-        self.cadastrar()
-
-        self.assertContains(self.confirmar(self.codigo_errado()), 'Código incorreto.')
-        self.assertContains(self.confirmar('12ab'), 'Digite os 6 dígitos do código.')
-
-        self.assert_sem_conta()
-        self.assertEqual(CadastroPendente.objects.get().tentativas, 1)
-
-    def test_depois_de_cinco_erros_o_codigo_certo_e_recusado(self):
-        self.cadastrar()
-        for _ in range(5):
-            self.confirmar(self.codigo_errado())
-
-        response = self.confirmar(codigo_enviado())
-
-        self.assertContains(response, 'limite de tentativas')
-        self.assert_sem_conta()
-
-    def test_codigo_expirado_e_recusado(self):
-        self.cadastrar()
-        self.envelhecer(codigo_expira_em=timedelta(minutes=11))
-
-        response = self.confirmar(codigo_enviado())
-
-        self.assertContains(response, 'O código expirou')
-        self.assert_sem_conta()
-
-    def test_cadastro_expirado_volta_ao_formulario(self):
-        self.cadastrar()
-        self.envelhecer(criado_em=timedelta(hours=2))
-
-        response = self.confirmar(codigo_enviado())
-
-        self.assertRedirects(response, reverse('cadastroProfissional'))
-        self.assert_sem_conta()
-
-    def test_confirmacao_sem_cadastro_pendente_volta_ao_formulario(self):
-        response = self.client.get(reverse('confirmarCadastro'))
-
-        self.assertRedirects(response, reverse('cadastroProfissional'))
-
-    def test_outro_navegador_nao_confirma_nem_altera_o_cadastro(self):
-        self.cadastrar()
-        codigo = codigo_enviado()
-        intruso = Client()
-
-        response = self.confirmar(codigo, client=intruso)
-        self.assertRedirects(response, reverse('cadastroProfissional'))
-
-        # O intruso repete o e-mail com outra senha: gera um registro à parte.
-        self.envelhecer(enviado_em=timedelta(minutes=2))
-        outra = 'Outra#Senha9!xyz'
-        self.cadastrar(client=intruso, senha=outra, confirmarSenha=outra)
-        codigo_do_intruso = codigo_enviado()
-        if codigo_do_intruso != codigo:
-            self.assertContains(
-                self.confirmar(codigo_do_intruso), 'Código incorreto.',
-            )
-
-        self.assertRedirects(self.confirmar(codigo), reverse('login'))
-        self.assertTrue(get_user_model().objects.get().check_password(SENHA_TESTE))
-        self.assertFalse(CadastroPendente.objects.exists())
-
-    def test_reenvio_troca_o_codigo_e_zera_as_tentativas(self):
-        self.cadastrar()
-        antigo = codigo_enviado()
-        self.confirmar(self.codigo_errado())
-        self.envelhecer(enviado_em=timedelta(minutes=2))
-
-        with patch('agenda.cadastro._gerar_codigo', return_value='123456'
-                   if antigo != '123456' else '654321'):
-            response = self.reenviar()
-
-        self.assertContains(response, 'Enviamos um novo código.')
-        self.assertEqual(len(mail.outbox), 2)
-        self.assertEqual(CadastroPendente.objects.get().tentativas, 0)
-        self.assertContains(self.confirmar(antigo), 'Código incorreto.')
-        self.assertRedirects(self.confirmar(codigo_enviado()), reverse('login'))
-
-    def test_reenvio_antes_de_um_minuto_e_recusado(self):
-        self.cadastrar()
-
-        response = self.reenviar()
-
-        self.assertContains(response, 'Aguarde um minuto')
-        self.assertEqual(len(mail.outbox), 1)
-
-    def test_limite_de_cinco_envios_por_email(self):
-        self.cadastrar()
-        for _ in range(4):
-            self.envelhecer(enviado_em=timedelta(minutes=2))
-            self.reenviar()
-        self.envelhecer(enviado_em=timedelta(minutes=2))
-
-        self.assertContains(self.reenviar(), 'Muitos códigos')
-        response = self.cadastrar(client=Client())
-        self.assertContains(response, 'Muitos códigos', status_code=429)
-        self.assertEqual(len(mail.outbox), 5)
-
-    def test_falha_no_envio_nao_deixa_cadastro_pendente(self):
-        with patch('agenda.cadastro.send_mail', side_effect=OSError):
-            with self.assertLogs('agenda.cadastro', 'ERROR') as logs:
-                response = self.cadastrar()
-
-        self.assertContains(response, 'Não foi possível enviar', status_code=503)
-        self.assertFalse(CadastroPendente.objects.exists())
-        self.assertNotIn('carla@example.com', ''.join(logs.output))
-
-    def test_falha_no_reenvio_mantem_o_codigo_anterior(self):
-        self.cadastrar()
-        codigo = codigo_enviado()
-        self.envelhecer(enviado_em=timedelta(minutes=2))
-
-        with patch('agenda.cadastro.send_mail', side_effect=OSError):
-            with self.assertLogs('agenda.cadastro', 'ERROR'):
-                response = self.reenviar()
-
-        self.assertContains(response, 'Não foi possível enviar')
-        self.assertRedirects(self.confirmar(codigo), reverse('login'))
-
-    def test_reenvio_exige_post(self):
-        self.assertEqual(
-            self.client.get(reverse('reenviarCodigo')).status_code, 405,
-        )
-
-
 class NormalizarCrpsMigrationTests(TestCase):
     def executar_migracao(self):
         migration = import_module('agenda.migrations.0012_normalizar_validar_crp')
@@ -1408,78 +1220,6 @@ class NormalizarCrpsMigrationTests(TestCase):
         self.assertEqual(profissional.crp, '02/123')
 
 
-class LoginTests(TestCase):
-    def setUp(self):
-        criar_profissional('ana', '0211111')
-        self.dados = {'email': 'ana@example.com', 'senha': SENHA_TESTE}
-
-    def test_next_vai_ao_template_e_e_respeitado(self):
-        destino = reverse('cadastroConsulta')
-        response = self.client.get(reverse('login'), {'next': destino})
-        self.assertContains(response, f'name="next" value="{destino}"')
-        response = self.client.post(reverse('login'), {**self.dados, 'next': destino})
-        self.assertRedirects(response, destino)
-
-    def test_next_externo_e_ignorado(self):
-        response = self.client.post(
-            reverse('login'), {**self.dados, 'next': 'https://externo.example/'},
-        )
-        self.assertRedirects(response, reverse('index'))
-
-    def test_credenciais_invalidas(self):
-        response = self.client.post(reverse('login'), {**self.dados, 'senha': 'errada'})
-        self.assertContains(response, 'Email ou senha inválidos!')
-        self.assertNotIn('_auth_user_id', self.client.session)
-
-
-class PerfilTests(TestCase):
-    def setUp(self):
-        self.ana = criar_profissional('ana', '0211111')
-        self.bruno = criar_profissional('bruno', '0222222')
-        self.client.force_login(self.ana.user)
-        self.url = reverse('updatePerfilProfissional')
-
-    def test_pagina_preenchida(self):
-        response = self.client.get(self.url)
-        self.assertContains(response, 'ana@example.com')
-        self.assertContains(response, '>Salvar</button>')
-
-    def test_atualiza_perfil_e_login_juntos(self):
-        response = self.client.post(self.url, {'email': 'Nova@Example.com', 'telefone': '87911112222'})
-        self.assertRedirects(response, self.url)
-        self.ana.refresh_from_db()
-        self.ana.user.refresh_from_db()
-        self.assertEqual(self.ana.email, 'nova@example.com')
-        self.assertEqual(self.ana.telefone, '87911112222')
-        self.assertEqual(self.ana.user.username, 'nova@example.com')
-        self.assertEqual(self.ana.user.email, 'nova@example.com')
-        self.assertEqual(self.client.get(self.url).status_code, 200)
-        self.client.logout()
-        self.assertTrue(self.client.login(username='nova@example.com', password=SENHA_TESTE))
-
-    def test_manter_o_proprio_email(self):
-        response = self.client.post(self.url, {'email': 'ana@example.com', 'telefone': '87911112222'})
-        self.assertRedirects(response, self.url)
-
-    def test_email_de_outro_profissional_e_rejeitado(self):
-        response = self.client.post(self.url, {'email': 'BRUNO@example.com', 'telefone': '1'})
-        self.assertEqual(response.status_code, 200)
-        self.assertIn('email', response.context['form'].errors)
-        self.ana.refresh_from_db()
-        self.assertEqual(self.ana.email, 'ana@example.com')
-
-    def test_corrida_pelo_email_vira_erro_de_validacao(self):
-        form = ProfissionalFormUpdate(
-            {'email': 'novo@example.com', 'telefone': '1'}, instance=self.ana,
-        )
-        self.assertTrue(form.is_valid())
-        get_user_model().objects.create_user(username='novo@example.com')
-        with self.assertRaises(ValidationError):
-            form.save()
-        self.ana.refresh_from_db()
-        self.assertEqual(self.ana.email, 'ana@example.com')
-
-
 class IsolamentoTests(TestCase):
     def setUp(self):
         self.ana, self.bruno = criar_profissionais_com_sessao(self.client)
@@ -1502,7 +1242,8 @@ class IsolamentoTests(TestCase):
 
     def test_nao_le_dados_de_outro_profissional(self):
         for nome in ('index', 'agendaProfissional', 'cadastroConsulta',
-                     'gerenciarHorarios', 'updatePerfilProfissional'):
+                     'gerenciarHorarios', 'removerHorarios',
+                     'updatePerfilProfissional'):
             with self.subTest(nome=nome):
                 response = self.client.get(reverse(nome))
                 self.assertNotContains(response, 'Paciente Sigiloso')
@@ -2089,6 +1830,74 @@ class AgendamentoConcorrenteTests(TransactionTestCase):
         self.assertEqual(self.ativas().count(), 1)
         self.assertEqual(OutboxEvent.objects.count(), 1)
         self.assertEqual(RequisicaoIdempotente.objects.count(), 1)
+
+    def test_remocao_concorrente_com_agendamento_nao_deixa_consulta_orfa(self):
+        paciente = Paciente.objects.create(
+            profissional=self.profissional,
+            nome='Paciente concorrente',
+            telefone='123',
+        )
+
+        resultado_agendamento, resultado_remocao = executar_em_paralelo([
+            lambda: agendar_consulta(
+                profissional=self.profissional,
+                paciente=paciente,
+                horario=self.horario,
+            ),
+            lambda: remover_horario(
+                profissional=self.profissional,
+                horario_id=self.horario.pk,
+            ),
+        ])
+
+        horario_existe = Agenda.objects.filter(pk=self.horario.pk).exists()
+        consulta = Consulta.objects.filter(paciente=paciente).first()
+        if isinstance(resultado_agendamento, Consulta):
+            self.assertIsInstance(resultado_remocao, HorarioComConsulta)
+            self.assertTrue(horario_existe)
+            self.assertEqual(consulta.agenda_id, self.horario.pk)
+        else:
+            self.assertIsInstance(resultado_agendamento, ValidationError)
+            self.assertIsNone(resultado_remocao)
+            self.assertFalse(horario_existe)
+            self.assertIsNone(consulta)
+            self.assertTrue(HorarioRemovido.objects.filter(
+                profissional=self.profissional,
+                data_hora=self.horario.data_hora,
+            ).exists())
+
+    def test_cancelamento_e_realizacao_concorrentes_tem_um_unico_vencedor(self):
+        paciente = Paciente.objects.create(
+            profissional=self.profissional,
+            nome='Paciente concorrente',
+            telefone='123',
+        )
+        consulta = agendar_consulta(
+            profissional=self.profissional,
+            paciente=paciente,
+            horario=self.horario,
+        )
+
+        resultados = executar_em_paralelo([
+            lambda: cancelar_consulta(
+                profissional=self.profissional, consulta_id=consulta.pk,
+            ),
+            lambda: realizar_consulta(
+                profissional=self.profissional, consulta_id=consulta.pk,
+            ),
+        ])
+
+        self.assertEqual(sum(resultado is True for resultado in resultados), 1)
+        self.assertEqual(
+            sum(isinstance(resultado, ValidationError) for resultado in resultados),
+            1,
+            resultados,
+        )
+        consulta.refresh_from_db()
+        self.assertIn(
+            consulta.status,
+            (Consulta.Status.CANCELADA, Consulta.Status.REALIZADA),
+        )
 
 class ListarPacientesTests(TestCase):
 
@@ -2979,6 +2788,8 @@ class ExclusaoPacienteTests(TestCase):
 
     def test_inativacao_cancela_consulta_futura_e_libera_o_horario(self):
         consulta = self.agendar()
+        horario = consulta.agenda
+        data_hora = consulta.data_hora
         self.marcar_enviada(consulta)
 
         response = self.client.post(
@@ -2988,7 +2799,9 @@ class ExclusaoPacienteTests(TestCase):
         self.assertContains(response, 'Consultas futuras canceladas: 1.')
         consulta.refresh_from_db()
         self.assertEqual(consulta.status, Consulta.Status.CANCELADA)
-        self.assertFalse(consulta.agenda.ocupado)
+        self.assertIsNone(consulta.agenda_id)
+        self.assertEqual(consulta.data_hora, data_hora)
+        self.assertFalse(horario.ocupado)
         self.assertEqual(
             self.exclusoes().get().status, OutboxEvent.Status.PENDENTE,
         )
@@ -3087,11 +2900,11 @@ class ConsultaFichaPacienteViewTests(TestCase):
         self.client.force_login(self.ana.user)
         self.url = reverse('fichaPaciente', args=[self.paciente.pk])
 
-    def criar_consulta(self, dias=0):
+    def criar_consulta(self, dias=0, status=Consulta.Status.REALIZADA):
         return Consulta.objects.create(
             paciente=self.paciente,
             data_hora=timezone.now() + timedelta(days=dias),
-            status=Consulta.Status.REALIZADA,
+            status=status,
         )
 
     def test_exige_login(self):
@@ -3156,6 +2969,133 @@ class ConsultaFichaPacienteViewTests(TestCase):
         self.assertContains(response, 'Reduzir ansiedade')
         self.assertContains(response, 'Dormir melhor')
         self.assertEqual(AcessoFichaPaciente.objects.count(), 1)
+
+    def test_realizacao_marca_consulta_e_repetir_nao_da_erro(self):
+        consulta = self.criar_consulta(status=Consulta.Status.AGENDADA)
+        url = reverse('realizacaoConsulta', args=[consulta.pk])
+
+        primeira_resposta = self.client.post(url)
+        segunda_resposta = self.client.post(url, follow=True)
+
+        self.assertRedirects(primeira_resposta, self.url)
+        self.assertContains(segunda_resposta, 'A consulta já está realizada.')
+        consulta.refresh_from_db()
+        self.assertEqual(consulta.status, Consulta.Status.REALIZADA)
+
+    def test_consulta_cancelada_nao_pode_ser_realizada(self):
+        consulta = self.criar_consulta(status=Consulta.Status.CANCELADA)
+
+        response = self.client.post(
+            reverse('realizacaoConsulta', args=[consulta.pk]),
+            follow=True,
+        )
+
+        self.assertContains(
+            response,
+            'Consultas canceladas não podem ser marcadas como realizadas.',
+        )
+        consulta.refresh_from_db()
+        self.assertEqual(consulta.status, Consulta.Status.CANCELADA)
+
+    def test_realizacao_rejeita_consulta_alheia_com_404(self):
+        consulta = Consulta.objects.create(
+            paciente=self.outro_paciente,
+            data_hora=timezone.now(),
+            status=Consulta.Status.AGENDADA,
+        )
+
+        response = self.client.post(
+            reverse('realizacaoConsulta', args=[consulta.pk])
+        )
+
+        self.assertEqual(response.status_code, 404)
+        consulta.refresh_from_db()
+        self.assertEqual(consulta.status, Consulta.Status.AGENDADA)
+
+    def test_realizacao_aceita_apenas_post(self):
+        consulta = self.criar_consulta(status=Consulta.Status.AGENDADA)
+
+        response = self.client.get(
+            reverse('realizacaoConsulta', args=[consulta.pk])
+        )
+
+        self.assertEqual(response.status_code, 405)
+        consulta.refresh_from_db()
+        self.assertEqual(consulta.status, Consulta.Status.AGENDADA)
+
+    def test_atividades_e_observacoes_so_podem_ser_registradas_apos_realizacao(self):
+        consulta = self.criar_consulta()
+        dados_atividade = {
+            'registro': 'atividade',
+            'consulta_id': consulta.pk,
+            'atividade': 'Exercício de respiração',
+        }
+        dados_observacao = {
+            'registro': 'observacao',
+            'consulta_id': consulta.pk,
+            'tipo': ObservacaoConsulta.Tipo.EVOLUCAO,
+            'observacao': 'Relatou melhora.',
+        }
+
+        atividade_response = self.client.post(self.url, dados_atividade)
+        observacao_response = self.client.post(self.url, dados_observacao)
+
+        self.assertRedirects(atividade_response, self.url)
+        self.assertRedirects(observacao_response, self.url)
+        self.assertTrue(Atividade.objects.filter(
+            consulta=consulta,
+            atividade='Exercício de respiração',
+        ).exists())
+        self.assertTrue(ObservacaoConsulta.objects.filter(
+            consulta=consulta,
+            tipo=ObservacaoConsulta.Tipo.EVOLUCAO,
+            observacao='Relatou melhora.',
+        ).exists())
+
+    def test_registro_clinico_e_bloqueado_em_consulta_nao_realizada(self):
+        for status in (Consulta.Status.AGENDADA, Consulta.Status.CANCELADA):
+            with self.subTest(status=status):
+                consulta = self.criar_consulta(status=status)
+                response = self.client.post(self.url, {
+                    'registro': 'atividade',
+                    'consulta_id': consulta.pk,
+                    'atividade': 'Não deve ser salvo',
+                }, follow=True)
+
+                self.assertContains(
+                    response,
+                    'Só consultas realizadas podem receber registros clínicos.',
+                )
+                self.assertFalse(Atividade.objects.filter(
+                    consulta=consulta,
+                ).exists())
+
+    def test_ficha_nao_aceita_registro_de_consulta_de_outro_paciente(self):
+        consulta = Consulta.objects.create(
+            paciente=self.outro_paciente,
+            data_hora=timezone.now(),
+            status=Consulta.Status.REALIZADA,
+        )
+
+        response = self.client.post(self.url, {
+            'registro': 'atividade',
+            'consulta_id': consulta.pk,
+            'atividade': 'Registro indevido',
+        })
+
+        self.assertEqual(response.status_code, 404)
+        self.assertFalse(Atividade.objects.filter(consulta=consulta).exists())
+
+    def test_ficha_exibe_formularios_de_registro_apenas_para_consulta_realizada(self):
+        realizada = self.criar_consulta()
+        self.criar_consulta(status=Consulta.Status.AGENDADA)
+
+        response = self.client.get(self.url)
+
+        self.assertContains(response, f'value="{realizada.pk}"')
+        self.assertContains(response, 'Salvar atividade')
+        self.assertContains(response, 'Salvar observação')
+        self.assertEqual(len(response.context['registros_consultas']), 2)
 
     def test_historicos_longos_sao_paginados(self):
         for indice in range(12):

@@ -1,20 +1,59 @@
 {% extends 'base_agenda.html' %}
+{% load humanize %}
 {% block title %}Agenda de {{ profissional.nome }}{% endblock %}
 {% block content %}
 <h1>Agenda de {{ profissional.nome }}</h1>
 <p>A grade padrão oferece os próximos 30 dias, de segunda a sexta, das 8h às 12h e das 14h às 18h. Horários cadastrados por você aparecem em qualquer dia e hora.</p>
 <p>Horários no fuso de São Paulo. Selecione <strong>Cadastrar nova consulta</strong> para reservar.</p>
+
 <p>
-    <a href="?semana={{ semana_anterior|date:'Y-m-d' }}">&larr; Semana anterior</a>
-    <strong>{{ inicio_semana|date:'d/m/Y' }} a {{ fim_semana|date:'d/m/Y' }}</strong>
-    <a href="?semana={{ proxima_semana|date:'Y-m-d' }}">Próxima semana &rarr;</a>
-    | <a href="?">Semana atual</a>
+    Visão:
+    {% if visao == 'semanal' and not periodo %}<strong>Semanal</strong>{% else %}<a href="?visao=semanal&amp;semana={{ inicio_semana|date:'Y-m-d' }}{% if filtros %}&amp;{{ filtros }}{% endif %}">Semanal</a>{% endif %}
+    |
+    {% if visao == 'mensal' and not periodo %}<strong>Mensal</strong>{% else %}<a href="?visao=mensal&amp;mes={{ mes_atual|date:'Y-m' }}{% if filtros %}&amp;{{ filtros }}{% endif %}">Mensal</a>{% endif %}
 </p>
+
+{% if periodo %}
+<p>
+    <strong>Período:</strong>
+    {% if periodo_de %}de {{ periodo_de|date:'d/m/Y' }}{% endif %}
+    {% if periodo_ate %}até {{ periodo_ate|date:'d/m/Y' }}{% endif %}
+</p>
+{% elif visao == 'mensal' %}
+<p>
+    <a href="?visao=mensal&amp;mes={{ mes_anterior|date:'Y-m' }}{% if filtros %}&amp;{{ filtros }}{% endif %}">&larr; Mês anterior</a>
+    <strong>{{ mes_atual|date:'m/Y' }}</strong>
+    <a href="?visao=mensal&amp;mes={{ proximo_mes|date:'Y-m' }}{% if filtros %}&amp;{{ filtros }}{% endif %}">Próximo mês &rarr;</a>
+    | <a href="?visao=mensal{% if filtros %}&amp;{{ filtros }}{% endif %}">Mês atual</a>
+</p>
+{% else %}
+<p>
+    <a href="?visao=semanal&amp;semana={{ semana_anterior|date:'Y-m-d' }}{% if filtros %}&amp;{{ filtros }}{% endif %}">&larr; Semana anterior</a>
+    <strong>{{ inicio_semana|date:'d/m/Y' }} a {{ fim_semana|date:'d/m/Y' }}</strong>
+    <a href="?visao=semanal&amp;semana={{ proxima_semana|date:'Y-m-d' }}{% if filtros %}&amp;{{ filtros }}{% endif %}">Próxima semana &rarr;</a>
+    | <a href="?visao=semanal{% if filtros %}&amp;{{ filtros }}{% endif %}">Semana atual</a>
+</p>
+{% endif %}
+
+<form method="get" class="filtros">
+    <input type="hidden" name="visao" value="{{ visao }}">
+    <input type="hidden" name="semana" value="{{ inicio_semana|date:'Y-m-d' }}">
+    <input type="hidden" name="mes" value="{{ mes_atual|date:'Y-m' }}">
+    {{ form.non_field_errors }}
+    <p>{{ form.status.label_tag }} {{ form.status }} {{ form.status.errors }}</p>
+    <p>{{ form.paciente.label_tag }} {{ form.paciente }} {{ form.paciente.errors }}</p>
+    <p>{{ form.de.label_tag }} {{ form.de }} {{ form.de.errors }}
+       {{ form.ate.label_tag }} {{ form.ate }} {{ form.ate.errors }}</p>
+    <button type="submit">Filtrar</button>
+    {% if filtros %}<a href="?visao={{ visao }}">Limpar filtros</a>{% endif %}
+</form>
+
+{% if mostrar_grade %}
 <h2>Horários da agenda</h2>
 {% for dia in dias %}
 <details class="dia"{% if forloop.first %} open{% endif %}>
     <summary>
-        <strong>{{ dia.data|date:'l, d/m' }}</strong>
+        <strong>{{ dia.data|naturalday:'l, d/m' }}</strong>
         <span class="resumo">{{ dia.livres }} livre{{ dia.livres|pluralize }} · {{ dia.ocupados }} ocupado{{ dia.ocupados|pluralize }}</span>
     </summary>
     <ul class="horarios">
@@ -42,33 +81,58 @@
 {% empty %}
 <p>Nenhum horário nesta semana.</p>
 {% endfor %}
+{% endif %}
+
 <h2>Consultas</h2>
 <div class="table-scroll">
 <table>
     <thead><tr><th>Cliente</th><th>Data e horário</th><th>Status</th><th>Ações</th></tr></thead>
     <tbody>
-    {% for consulta in consultas %}
+    {% for consulta in pagina %}
     <tr>
         <td>{{ consulta.paciente.nome }}</td>
-        <td>{{ consulta.data_hora|date:'d/m/Y H:i' }}</td>
+        <td>{{ consulta.data_hora|naturalday:'d/m/Y' }} às {{ consulta.data_hora|date:'H:i' }}</td>
         <td>{{ consulta.get_status_display }}</td>
         <td>
         {% if consulta.status == 'AGENDADA' %}
             <a href="{% url 'remarcacaoConsulta' consulta.pk %}">Remarcar</a>
+            <form method="post" action="{% url 'realizacaoConsulta' consulta.pk %}">
+                {% csrf_token %}
+                <input type="hidden" name="semana" value="{{ consulta.data_hora|date:'Y-m-d' }}">
+                <button type="submit">Marcar realizada</button>
+            </form>
             <details class="cancelar">
                 <summary>Cancelar</summary>
                 <form method="post" action="{% url 'cancelamentoConsulta' consulta.pk %}">
                     {% csrf_token %}
-                    <input type="hidden" name="semana" value="{{ inicio_semana|date:'Y-m-d' }}">
+                    <input type="hidden" name="semana" value="{{ consulta.data_hora|date:'Y-m-d' }}">
                     <p>O horário será liberado.</p>
                     <button type="submit" class="perigo">Confirmar cancelamento</button>
                 </form>
             </details>
+        {% elif consulta.status == 'REALIZADA' %}
+            <a href="{% url 'fichaPaciente' consulta.paciente_id %}">Registrar atividades e observações</a>
         {% endif %}
         </td>
     </tr>
-    {% empty %}<tr><td colspan="4">Nenhuma consulta nesta semana.</td></tr>{% endfor %}
+    {% empty %}<tr><td colspan="4">Nenhuma consulta encontrada{% if filtros or periodo %} para os filtros selecionados{% elif visao == 'mensal' %} neste mês{% else %} nesta semana{% endif %}.</td></tr>{% endfor %}
     </tbody>
 </table>
 </div>
+
+{% if not filtros and not periodo and visao == 'semanal' and not pagina.object_list %}
+<p>
+    <a href="?semana={{ proxima_semana|date:'Y-m-d' }}">Ver próxima semana</a>
+    |
+    <a href="?visao=mensal&amp;mes={{ mes_atual|date:'Y-m' }}">Ver mês atual</a>
+</p>
+{% endif %}
+
+{% if pagina.paginator.num_pages > 1 %}
+<p class="paginacao">
+    {% if pagina.has_previous %}<a href="?{{ parametros }}&amp;page={{ pagina.previous_page_number }}">&larr; Anterior</a>{% endif %}
+    Página {{ pagina.number }} de {{ pagina.paginator.num_pages }}
+    {% if pagina.has_next %}<a href="?{{ parametros }}&amp;page={{ pagina.next_page_number }}">Próxima &rarr;</a>{% endif %}
+</p>
+{% endif %}
 {% endblock %}

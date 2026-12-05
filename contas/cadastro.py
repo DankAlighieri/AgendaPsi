@@ -16,7 +16,7 @@ from django.template.loader import render_to_string
 from django.utils import timezone
 from django.utils.crypto import constant_time_compare, salted_hmac
 
-from .models import CadastroPendente, Profissional
+from agenda.models import CadastroPendente, Profissional
 
 
 VALIDADE_CODIGO = timedelta(minutes=10)
@@ -86,7 +86,7 @@ def _verificar_limite_de_envio(email):
 
 
 def _enviar_codigo(cadastro, codigo):
-    mensagem = render_to_string('emails/codigo_cadastro.txt', {
+    mensagem = render_to_string('contas/emails/codigo_cadastro.txt', {
         'nome': cadastro.nome,
         'codigo': codigo,
         'minutos': int(VALIDADE_CODIGO.total_seconds() // 60),

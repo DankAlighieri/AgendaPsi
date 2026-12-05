@@ -1,12 +1,26 @@
 import re
 
 from django import forms
-from django.contrib.auth import get_user_model
-from django.contrib.auth.password_validation import validate_password
-from django.db import transaction, IntegrityError
 from django.utils import timezone
-from .models import Agenda, Paciente, Profissional,Tratamento, ObjetivoTerapeutico
+from .models import ObservacaoConsulta
+from .models import Agenda, Paciente, Tratamento, ObjetivoTerapeutico
 from .services import MAX_SEMANAS_LOTE, horarios_futuros
+from .models import (
+    Agenda, Atividade, Consulta, ObservacaoConsulta, Paciente,
+    Tratamento, ObjetivoTerapeutico,
+)
+
+def validar_periodo(form, cleaned):
+    data_inicio = cleaned.get("data_inicio")
+    data_fim_prevista = cleaned.get("data_fim_prevista")
+
+    if data_inicio and data_fim_prevista and data_fim_prevista < data_inicio:
+        form.add_error(
+            "data_fim_prevista",
+            "A data de término prevista não pode ser anterior à data de início.",
+        )
+
+
 ###
 # Reutilizando o modelo de dados ja definido
 class TratamentoFormCadastro(forms.ModelForm):
@@ -53,20 +67,49 @@ class TratamentoFormCadastro(forms.ModelForm):
 
     def clean(self):
         cleaned = super().clean()
-        data_inicio = cleaned.get("data_inicio")
-        data_fim_prevista = cleaned.get("data_fim_prevista")
-
-        if (
-            data_inicio
-            and data_fim_prevista
-            and data_fim_prevista < data_inicio
-        ):
-            self.add_error(
-                "data_fim_prevista",
-                "A data de término prevista não pode ser anterior à data de início.",
-            )
-
+        validar_periodo(self, cleaned)
         return cleaned
+
+
+class VersaoForm(forms.Form):
+    versao = forms.IntegerField(min_value=0, widget=forms.HiddenInput)
+
+
+class TratamentoFormEdicao(forms.ModelForm):
+    data_inicio = forms.DateField(
+        label="Data de início",
+        widget=forms.DateInput(attrs={"type": "date"}, format="%Y-%m-%d"),
+    )
+    data_fim_prevista = forms.DateField(
+        label="Data de término prevista",
+        required=False,
+        widget=forms.DateInput(attrs={"type": "date"}, format="%Y-%m-%d"),
+    )
+    frequencia = forms.ChoiceField(
+        label="Frequência",
+        choices=Tratamento.Frequencia.choices,
+    )
+    objetivo = forms.CharField(
+        label="Objetivo",
+        required=False,
+        widget=forms.Textarea(attrs={"rows": 4}),
+    )
+    versao = forms.IntegerField(min_value=0, widget=forms.HiddenInput)
+
+    class Meta:
+        model = Tratamento
+        # Paciente e situação não são editáveis.
+        fields = ["data_inicio", "data_fim_prevista", "frequencia", "objetivo"]
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.initial["versao"] = self.instance.versao
+
+    def clean(self):
+        cleaned = super().clean()
+        validar_periodo(self, cleaned)
+        return cleaned
+
 
 class GestaoObjetivosForm(forms.ModelForm):
     class Meta:
@@ -271,127 +314,6 @@ class PacienteFormUpdate(forms.ModelForm):
                 paciente.save()
         return paciente
 
-class ProfissionalFormCadastro(forms.ModelForm):
-    crp = forms.CharField(max_length=20)
-
-    senha = forms.CharField(
-        label="Senha",
-        widget=forms.PasswordInput # esconder input com *
-    )
-
-    confirmarSenha = forms.CharField(
-        label="Confirmar Senha",
-        widget=forms.PasswordInput
-    )
-
-    class Meta:
-        model = Profissional
-        fields = ["nome", "email", "telefone", "crp"]
-
-    def clean_crp(self):
-        crp = re.sub(r"\D", "", self.cleaned_data["crp"])
-        # 2 dígitos da região mais 4 a 6 do registro
-        if not re.fullmatch(r"[0-9]{6,8}", crp):
-            raise forms.ValidationError(
-                "Informe um CRP válido: região (2 dígitos) e registro (4 a 6 dígitos)."
-            )
-        return crp
-
-    def clean_email(self):
-        email = self.cleaned_data["email"].strip().lower()
-        User = get_user_model()
-
-        if Profissional.objects.filter(email__iexact=email).exists():
-            raise forms.ValidationError("Já existe um profissional com este e-mail.")
-
-        if User.objects.filter(username__iexact=email).exists():
-            raise forms.ValidationError("Este e-mail não pode ser usado.")
-
-        return email
-
-    def clean(self):
-        cleaned = super().clean()
-        senha = cleaned.get("senha")
-
-        if senha and senha != cleaned.get("confirmarSenha"):
-            self.add_error("confirmarSenha", "As senhas não são iguais!")
-        elif senha:
-            email = cleaned.get("email", "")
-            # Usuário ainda não salvo, para comparar a senha com o e-mail e o nome.
-            candidato = get_user_model()(
-                username=email, email=email, first_name=cleaned.get("nome", "")
-            )
-            try:
-                validate_password(senha, user=candidato)
-            except forms.ValidationError as exec:
-                self.add_error("senha", exec)
-        return cleaned
-
-# Este formulário só valida: a conta é criada em agenda.cadastro,
-# depois da confirmação do e-mail.
-class CodigoConfirmacaoForm(forms.Form):
-    codigo = forms.RegexField(
-        label="Código de confirmação",
-        regex=r"\A[0-9]{6}\Z",
-        error_messages={"invalid": "Digite os 6 dígitos do código."},
-        widget=forms.TextInput(attrs={
-            "inputmode": "numeric",
-            "autocomplete": "one-time-code",
-            "maxlength": "6",
-            "autofocus": True,
-        }),
-    )
-
-class ProfissionalFormUpdate(forms.ModelForm):
-    class Meta:
-        model = Profissional
-        fields = ["email", "telefone"]
-        labels = {"email": "E-mail", "telefone": "Telefone"}
-
-    def clean_email(self):
-        email = self.cleaned_data["email"].strip().lower()
-        User = get_user_model()
-
-        outro_profissional = Profissional.objects.filter(
-            email__iexact=email
-        ).exclude(pk=self.instance.pk)
-        outro_user = User.objects.filter(
-            username__iexact=email
-        ).exclude(pk=self.instance.user_id)
-        if outro_profissional.exists() or outro_user.exists():
-            raise forms.ValidationError("Já existe um profissional com este e-mail.")
-
-        return email
-
-    def save(self, commit=True):
-        profissional = super().save(commit=False)
-
-        if not commit:
-            return profissional
-        try:
-            with transaction.atomic():
-                user = profissional.user
-                user.email = user.username = profissional.email
-                user.save(update_fields=["email", "username"])
-                profissional.save(update_fields=["email", "telefone"])
-        except IntegrityError:
-            raise forms.ValidationError(
-                {"email": "Já existe um profissional com este e-mail."}
-            )
-
-        return profissional
-
-class LoginForm(forms.Form):
-    email = forms.CharField(
-        label="email",
-        max_length=100
-    )
-
-    senha = forms.CharField(
-        label="senha",
-        widget=forms.PasswordInput
-    )  
-
 class ConsultaForm(forms.Form):
     paciente = forms.ModelChoiceField(
         label='Cliente', queryset=Paciente.objects.none(), empty_label='Selecione o cliente'
@@ -429,6 +351,29 @@ class RemarcacaoForm(forms.Form):
         self.fields['agenda'].error_messages['invalid_choice'] = (
             'Este horário não está disponível. Escolha outro horário da lista.'
         )
+
+
+class AtividadeConsultaForm(forms.ModelForm):
+    class Meta:
+        model = Atividade
+        fields = ['atividade']
+        labels = {'atividade': 'Atividade realizada'}
+        widgets = {
+            'atividade': forms.Textarea(attrs={'rows': 3}),
+        }
+
+
+class ObservacaoConsultaForm(forms.ModelForm):
+    class Meta:
+        model = ObservacaoConsulta
+        fields = ['tipo', 'observacao']
+        labels = {
+            'tipo': 'Tipo de observação',
+            'observacao': 'Observação clínica',
+        }
+        widgets = {
+            'observacao': forms.Textarea(attrs={'rows': 3}),
+        }
 
 
 class HorarioIndividualForm(forms.Form):
@@ -475,3 +420,58 @@ class HorariosLoteForm(forms.Form):
     chave_idempotencia = forms.UUIDField(
         widget=forms.HiddenInput,
     )
+    
+class AgendaFiltroForm(forms.Form):
+    """Filtros GET da agenda. O profissional vem da sessão, nunca do GET."""
+
+    status = forms.ChoiceField(
+        label='Status', required=False,
+        choices=[('', 'Todos')] + list(Consulta.Status.choices),
+    )
+    paciente = forms.ModelChoiceField(
+        label='Paciente', required=False,
+        queryset=Paciente.objects.none(), empty_label='Todos',
+    )
+    de = forms.DateField(
+        label='De', required=False,
+        widget=forms.DateInput(attrs={'type': 'date'}),
+    )
+    ate = forms.DateField(
+        label='Até', required=False,
+        widget=forms.DateInput(attrs={'type': 'date'}),
+    )
+
+    def __init__(self, *args, profissional, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Inclui inativos: o histórico deve continuar consultável.
+        self.fields['paciente'].queryset = profissional.pacientes.order_by(
+            'nome', 'pk'
+        )
+
+    def clean(self):
+        cleaned = super().clean()
+        de, ate = cleaned.get('de'), cleaned.get('ate')
+        if de and ate and ate < de:
+            self.add_error(
+                'ate', 'A data final não pode ser anterior à data inicial.'
+            )
+        return cleaned
+
+
+LIMITE_OBSERVACAO = 5000
+
+
+class ObservacaoForm(forms.Form):
+    """Tipo e texto. Consulta, profissional e data nunca vêm do formulário."""
+
+    tipo = forms.ChoiceField(
+        label='Tipo', choices=ObservacaoConsulta.Tipo.choices,
+    )
+    observacao = forms.CharField(
+        label='Observação', max_length=LIMITE_OBSERVACAO,
+        widget=forms.Textarea(attrs={'rows': 6}),
+    )
+
+    def clean_observacao(self):
+        # O navegador envia CRLF no textarea.
+        return self.cleaned_data['observacao'].replace('\r\n', '\n')

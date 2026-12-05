@@ -1,0 +1,20 @@
+{% extends 'base_agenda.html' %}
+{% block title %}Nova observação{% endblock %}
+{% block content %}
+<h1>Nova observação</h1>
+<p>
+    <strong>Paciente:</strong> {{ consulta.paciente.nome }} ·
+    <strong>Consulta:</strong> {{ consulta.data_hora|date:'d/m/Y' }} às {{ consulta.data_hora|date:'H:i' }}
+</p>
+<p class="aviso">A data do registro é definida pelo sistema. Depois de registrada, a observação não pode ser editada nem excluída, e o texto é guardado cifrado.</p>
+<form method="post">
+    {% csrf_token %}
+    <input type="hidden" name="chave_idempotencia" value="{{ chave_idempotencia }}">
+    {{ form.non_field_errors }}
+    <p>{{ form.tipo.label_tag }}{{ form.tipo }}{{ form.tipo.errors }}</p>
+    <p>{{ form.observacao.label_tag }}{{ form.observacao }}{{ form.observacao.errors }}</p>
+    <button type="submit">Registrar observação</button>
+</form>
+<p><a href="{% url 'fichaPaciente' consulta.paciente_id %}">Voltar à ficha do paciente</a></p>
+{% endblock %}
+ 

@@ -18,6 +18,9 @@
         .cancelar summary { margin-top: 8px; color: #a11; cursor: pointer; }
         button.perigo { background: #a11; }
         .message { padding: 12px; background: #e8f5e9; border-radius: 8px; }
+        .message.error { background: #fdecea; color: #8a1010; }
+        .aviso { padding: 12px; background: #eef2ff; border-radius: 8px; }
+        textarea { width: 100%; padding: 12px; border: 1px solid #bbb; border-radius: 8px; font-family: inherit; }
         .table-scroll { overflow-x: auto; }
         table { width: 100%; border-collapse: collapse; margin: 20px 0; }
         th, td { text-align: left; padding: 12px; border-bottom: 1px solid #ddd; }
@@ -39,8 +42,10 @@
         <a href="{% url 'index' %}">Home</a>
         <a href="{% url 'cadastroConsulta' %}">Cadastrar nova consulta</a>
         <a href="{% url 'gerenciarHorarios' %}">Cadastrar horários na agenda</a>
+        <a href="{% url 'removerHorarios' %}">Remover horário na agenda</a>
         <a href="{%url 'cadastroPaciente'%}"> Cadastrar Novo Paciente</a>
         <a href="{% url 'listarPacientes' %}">Meus pacientes</a>
+        <a href="{% url 'google_calendar' %}">Google Calendar</a>
         <a href="{%url 'updatePerfilProfissional'%}">Atualizar perfil</a>
         {% if user.is_authenticated %}
             <form method="POST" action="{% url 'logout' %}">
@@ -49,7 +54,7 @@
             </form>
         {% endif %}
     </nav>
-    {% for message in messages %}<p class="message" role="status">{{ message }}</p>{% endfor %}
+    {% for message in messages %}<p class="message{% if message.tags %} {{ message.tags }}{% endif %}" role="status">{{ message }}</p>{% endfor %}
     {% block content %}{% endblock %}
 </main>
 </body>

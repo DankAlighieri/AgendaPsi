@@ -5,6 +5,7 @@ from django.core.exceptions import ValidationError
 from django.core.validators import RegexValidator
 from django.utils import timezone
 from django.conf import settings
+from .cifra import TextoCifradoField
 
 class Profissional(models.Model):
     user = models.OneToOneField(
@@ -122,6 +123,23 @@ class Agenda(models.Model):
         return f'{horario:%d/%m/%Y %H:%M} - {self.profissional}'
 
 
+class HorarioRemovido(models.Model):
+    profissional = models.ForeignKey(
+        Profissional,
+        on_delete=models.CASCADE,
+        related_name='horarios_removidos'
+    )
+
+    data_hora = models.DateTimeField('Data de horario')
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['profissional', 'data_hora'],
+                name='horario_removido_unico',
+            ),
+        ]
+
 class Consulta(models.Model):
     class SyncStatusGoogleCalendar(models.TextChoices):
         PENDENTE = 'PENDENTE', 'Pendente'
@@ -175,6 +193,12 @@ class Consulta(models.Model):
                 name='consulta_ativa_por_horario',
             ),
         ]
+        indexes = [
+                    models.Index(
+                        fields=['paciente', 'data_hora', 'status'],
+                        name='consulta_pac_data_status_idx',
+                    ),
+        ]
 
     def clean(self):
         super().clean()
@@ -221,6 +245,9 @@ class Tratamento(models.Model):
 
     ativo = models.BooleanField(default=True)
 
+    # Aumenta a cada edição ou encerramento: controle otimista.
+    versao = models.PositiveIntegerField('Versão', default=0)
+
     def __str__(self):
         return f'Tratamento de {self.paciente} desde {self.data_inicio:%d/%m/%Y}'
 
@@ -256,9 +283,11 @@ class ObservacaoConsulta(models.Model):
         default=Tipo.OUTRO
     )
 
-    observacao = models.TextField()
+    # Cifrado em repouso (RN05): veja agenda/cifra.py.
+    observacao = TextoCifradoField()
 
-    data_registro = models.DateTimeField(default=timezone.now)
+    # Definida pelo servidor; nenhum formulário a aceita.
+    data_registro = models.DateTimeField(default=timezone.now, editable=False)
 
     class Meta:
         db_table = 'observacao_consulta'
@@ -320,6 +349,7 @@ class OutboxEvent(models.Model):
         ANULADO = 'ANULADO', 'Anulado'
 
     tipo = models.CharField(max_length=20, choices=Tipo.choices)
+    correlation_id = models.UUIDField(default=uuid4, editable=False, db_index=True)
     # SET_NULL: o pedido de exclusão no Google precisa sobreviver à consulta.
     consulta = models.ForeignKey(
         Consulta, on_delete=models.SET_NULL, null=True, blank=True,
@@ -374,6 +404,11 @@ class RequisicaoIdempotente(models.Model):
         Consulta, on_delete=models.CASCADE, null=True, blank=True,
         related_name='+',
     )
+    # Observação criada por esta requisição (reenvio com a mesma chave).
+    observacao = models.ForeignKey(
+        ObservacaoConsulta, on_delete=models.CASCADE, null=True, blank=True,
+        related_name='+',
+    )
     criado_em = models.DateTimeField(default=timezone.now)
 
     class Meta:
@@ -400,3 +435,62 @@ class AcessoFichaPaciente(models.Model):
             f'Acesso do profissional {self.profissional_id} '
             f'à ficha do paciente {self.paciente_id} em {self.acessado_em}'
         )
+
+
+class AuditoriaImutavel(Exception):
+    """A trilha de auditoria só aceita inclusões."""
+
+
+class RegistroAuditoriaQuerySet(models.QuerySet):
+    # bulk_update passa por update().
+    def update(self, **kwargs):
+        raise AuditoriaImutavel('Registros de auditoria não podem ser alterados.')
+
+    def delete(self):
+        raise AuditoriaImutavel('Registros de auditoria não podem ser apagados.')
+
+
+class RegistroAuditoria(models.Model):
+    """Quem mudou o quê em um registro clínico (P3). Nunca guarda valores."""
+
+    class Acao(models.TextChoices):
+        EDICAO = 'EDICAO', 'Edição'
+        ENCERRAMENTO = 'ENCERRAMENTO', 'Encerramento'
+        OBSERVACAO = 'OBSERVACAO', 'Inclusão de observação'
+
+    # Sem chaves estrangeiras: a trilha sobrevive aos registros que descreve.
+    profissional_id = models.PositiveBigIntegerField('Profissional (id)')
+    entidade = models.CharField(max_length=30)
+    registro_id = models.PositiveBigIntegerField('Registro (id)')
+    acao = models.CharField('Ação', max_length=12, choices=Acao.choices)
+    campos = models.JSONField('Campos alterados', default=list)
+    ocorrido_em = models.DateTimeField(
+        'Ocorrido em', default=timezone.now, editable=False
+    )
+    correlation_id = models.UUIDField('Correlation ID')
+
+    objects = RegistroAuditoriaQuerySet.as_manager()
+
+    class Meta:
+        verbose_name = 'registro de auditoria'
+        verbose_name_plural = 'registros de auditoria'
+        ordering = ['-ocorrido_em', '-pk']
+        indexes = [
+            models.Index(
+                fields=['entidade', 'registro_id', 'ocorrido_em'],
+                name='auditoria_registro_idx',
+            ),
+        ]
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            raise AuditoriaImutavel('Registros de auditoria não podem ser alterados.')
+        # Impede que uma instância nova com id existente vire UPDATE.
+        kwargs['force_insert'] = True
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise AuditoriaImutavel('Registros de auditoria não podem ser apagados.')
+
+    def __str__(self):
+        return f'{self.get_acao_display()} de {self.entidade} {self.registro_id}'

@@ -1,0 +1,20 @@
+{% extends "cadastro.html" %}
+
+{% block integracoes %}
+    <section class="aviso" aria-labelledby="google-calendar-title">
+        <h2 id="google-calendar-title">Google Calendar</h2>
+        {% if google_conectado %}
+            <p>Agenda Google conectada.</p>
+            <form method="post" action="{% url 'google_desconectar' %}">
+                {% csrf_token %}
+                <button class="secundario" type="submit">Desconectar Google Calendar</button>
+            </form>
+        {% else %}
+            <p>Conecte sua conta para testar a integração com o Google Calendar.</p>
+            <form method="get" action="{% url 'google_conectar' %}">
+                <button type="submit">Conectar Google Calendar</button>
+            </form>
+        {% endif %}
+        <p><a href="{% url 'google_calendar' %}">Abrir integração Google Calendar</a></p>
+    </section>
+{% endblock %}

@@ -2,15 +2,18 @@ from datetime import date, datetime, timezone as datetime_timezone
 from hashlib import sha256
 from itertools import groupby
 from zoneinfo import ZoneInfo
-from django.db import IntegrityError, transaction
+from django.db import DatabaseError, IntegrityError, transaction
 from django.db.models import Exists, F, OuterRef, ProtectedError, Subquery
 from django.core.exceptions import ValidationError
 from django.utils import timezone
 from datetime import time, timedelta
+import hmac
 from uuid import NAMESPACE_URL, uuid5
+from . import cifra
 from .models import (
-    Agenda, Atividade, Consulta, LoteAgenda, ObservacaoConsulta, OutboxEvent,
-    Paciente, RequisicaoIdempotente, Tratamento,
+    Agenda, Atividade, Consulta, LoteAgenda, ObjetivoTerapeutico,
+    ObservacaoConsulta, OutboxEvent, Paciente, RegistroAuditoria,
+    RequisicaoIdempotente, Tratamento, HorarioRemovido
 )
 
 
@@ -35,9 +38,18 @@ def horarios_padrao(profissional):
     existentes = set(Agenda.objects.filter(
         profissional=profissional, data_hora__in=datas
     ).values_list('data_hora', flat=True))
+
+    excluidos = set(
+        HorarioRemovido.objects.filter(
+            profissional=profissional,
+            data_hora__in=datas,
+        ).values_list('data_hora', flat=True)
+    )
+
     Agenda.objects.bulk_create([
         Agenda(profissional=profissional, data_hora=inicio, automatico=True)
-        for inicio in datas if inicio not in existentes
+        for inicio in datas
+        if inicio not in existentes and inicio not in excluidos
     ], ignore_conflicts=True)
     return Agenda.objects.filter(profissional=profissional, data_hora__in=datas)
 
@@ -90,6 +102,56 @@ def intervalo_semana(valor):
     )
     return segunda, inicio, fim
 
+def intervalo_mes(valor):
+    """Mês de `valor` ("YYYY-MM") no fuso local: (primeiro dia, início, fim)."""
+    hoje = timezone.localdate()
+    try:
+        ano, mes = (int(parte) for parte in valor.split('-'))
+        primeiro = date(ano, mes, 1)
+    except (AttributeError, TypeError, ValueError):
+        primeiro = hoje.replace(day=1)
+
+    if abs((primeiro - hoje).days) > 730:
+        primeiro = hoje.replace(day=1)
+
+    proximo = (primeiro + timedelta(days=32)).replace(day=1)
+    inicio = timezone.make_aware(datetime.combine(primeiro, time.min))
+    fim = timezone.make_aware(datetime.combine(proximo, time.min))
+    return primeiro, inicio, fim
+
+
+def intervalo_periodo(de, ate):
+    """Período por datas locais, com `ate` inclusivo. Qualquer ponta pode faltar."""
+    inicio = (
+        timezone.make_aware(datetime.combine(de, time.min)) if de else None
+    )
+    fim = (
+        timezone.make_aware(
+            datetime.combine(ate + timedelta(days=1), time.min)
+        )
+        if ate else None
+    )
+    return inicio, fim
+
+
+def consultas_do_profissional(
+    profissional, *, inicio=None, fim=None, status=None, paciente=None,
+):
+    """Consultas dos pacientes do profissional, lidas só do banco local.
+
+    O filtro por profissional está no queryset base. Início é inclusivo e fim
+    é exclusivo. A ordem (data_hora, pk) mantém a paginação estável.
+    """
+    consultas = Consulta.objects.filter(paciente__profissional=profissional)
+    if inicio is not None:
+        consultas = consultas.filter(data_hora__gte=inicio)
+    if fim is not None:
+        consultas = consultas.filter(data_hora__lt=fim)
+    if status:
+        consultas = consultas.filter(status=status)
+    if paciente is not None:
+        consultas = consultas.filter(paciente=paciente)
+    return consultas.select_related('paciente').order_by('data_hora', 'pk')
 
 def agrupar_por_dia(horarios):
     """Agrupa horários, já ordenados e anotados com `reservado`, por dia local."""
@@ -114,6 +176,32 @@ class ConflitoAgendamento(ValidationError):
 
 class ChaveIdempotenciaReutilizada(ValidationError):
     """Mesma Idempotency-Key com dados diferentes. A view responde 422."""
+
+
+class HorarioComConsulta(ValidationError):
+    """O horário não pode ser removido enquanto houver consulta vinculada."""
+
+
+def remover_horario(*, profissional, horario_id):
+    """Remove um horário livre e registra a supressão da grade automática."""
+    try:
+        with transaction.atomic():
+            horario = Agenda.objects.select_for_update().get(
+                pk=horario_id,
+                profissional=profissional,
+            )
+            if Consulta.objects.filter(agenda_id=horario.pk).exists():
+                raise HorarioComConsulta(
+                    'Cancele ou remarque a consulta antes de remover este horário.'
+                )
+
+            HorarioRemovido.objects.get_or_create(
+                profissional=profissional,
+                data_hora=horario.data_hora,
+            )
+            horario.delete()
+    except Agenda.DoesNotExist as exc:
+        raise ValidationError('Horário indisponível para este profissional.') from exc
 
 
 def google_event_id_para(consulta_id):
@@ -346,45 +434,119 @@ def _encerrar_eventos_google(consulta, *, versao):
     return True
 
 
+def _transicionar_consulta_agendada(consulta, *, destino, **campos):
+    """Aplica uma única transição concorrente a partir de AGENDADA."""
+    destinos = Consulta.Status
+    if destino not in (destinos.CANCELADA, destinos.REALIZADA):
+        raise ValueError('Transição de consulta não permitida.')
+
+    if consulta.status == destino:
+        return False
+    if consulta.status != destinos.AGENDADA:
+        if destino == destinos.REALIZADA:
+            raise ValidationError(
+                'Consultas canceladas não podem ser marcadas como realizadas.'
+            )
+        raise ValidationError('Consultas realizadas não podem ser canceladas.')
+
+    atualizadas = Consulta.objects.filter(
+        pk=consulta.pk, status=destinos.AGENDADA,
+    ).update(status=destino, **campos)
+    if not atualizadas:
+        consulta.refresh_from_db()
+        if consulta.status == destino:
+            return False
+        if consulta.status != destinos.AGENDADA:
+            if destino == destinos.REALIZADA:
+                raise ValidationError(
+                    'Consultas canceladas não podem ser marcadas como realizadas.'
+                )
+            raise ValidationError('Consultas realizadas não podem ser canceladas.')
+        raise ValidationError('A consulta não pôde ser atualizada.')
+
+    consulta.refresh_from_db()
+    return True
+
+
+def _consulta_do_profissional_bloqueada(profissional, consulta_id):
+    try:
+        return Consulta.objects.select_for_update(of=('self',)).get(
+            pk=consulta_id, paciente__profissional=profissional,
+        )
+    except Consulta.DoesNotExist as exc:
+        raise ValidationError(
+            'Consulta indisponível para este psicólogo.'
+        ) from exc
+
+
+def realizar_consulta(*, profissional, consulta_id):
+    """Marca como realizada; repetir a transição é idempotente."""
+    with transaction.atomic():
+        consulta = _consulta_do_profissional_bloqueada(
+            profissional, consulta_id
+        )
+        return _transicionar_consulta_agendada(
+            consulta, destino=Consulta.Status.REALIZADA,
+        )
+
+
+def registrar_atividade_consulta(*, profissional, consulta_id, atividade):
+    with transaction.atomic():
+        consulta = _consulta_do_profissional_bloqueada(
+            profissional, consulta_id
+        )
+        if consulta.status != Consulta.Status.REALIZADA:
+            raise ValidationError(
+                'Só consultas realizadas podem receber registros clínicos.'
+            )
+        return Atividade.objects.create(
+            consulta=consulta, atividade=atividade,
+        )
+
+
+def registrar_observacao_consulta(
+    *, profissional, consulta_id, tipo, observacao,
+):
+    with transaction.atomic():
+        consulta = _consulta_do_profissional_bloqueada(
+            profissional, consulta_id
+        )
+        if consulta.status != Consulta.Status.REALIZADA:
+            raise ValidationError(
+                'Só consultas realizadas podem receber registros clínicos.'
+            )
+        return ObservacaoConsulta.objects.create(
+            consulta=consulta, tipo=tipo, observacao=observacao,
+        )
+
+
 def cancelar_consulta(*, profissional, consulta_id):
     """Cancela a consulta, liberando o horário, e ajusta a outbox.
 
     Devolve False se ela já estava cancelada. A consulta nunca é apagada.
     """
-    try:
-        with transaction.atomic():
-            # a consulta é resolvida no escopo do profissional
-            consulta = Consulta.objects.select_for_update(of=('self',)).get(
-                pk=consulta_id, paciente__profissional=profissional
+    with transaction.atomic():
+        consulta = _consulta_do_profissional_bloqueada(
+            profissional, consulta_id
+        )
+        cancelou = _transicionar_consulta_agendada(
+            consulta,
+            destino=Consulta.Status.CANCELADA,
+            versao=F('versao') + 1,
+            agenda=None,
+        )
+        if not cancelou:
+            return False
+
+        excluir = _encerrar_eventos_google(consulta, versao=consulta.versao)
+        sincronizacao = Consulta.SyncStatusGoogleCalendar
+        Consulta.objects.filter(pk=consulta.pk).update(
+            google_sync_status=(
+                sincronizacao.PENDENTE if excluir
+                else sincronizacao.SINCRONIZADO
             )
-            if consulta.status == Consulta.Status.CANCELADA:
-                return False
-
-            # O filtro por status vale mesmo sem SELECT ... FOR UPDATE
-            atualizadas = Consulta.objects.filter(
-                pk=consulta.pk, status=Consulta.Status.AGENDADA,
-            ).update(status=Consulta.Status.CANCELADA, versao=F('versao') + 1)
-            if not atualizadas:
-                consulta.refresh_from_db()
-                if consulta.status == Consulta.Status.CANCELADA:
-                    return False
-                raise ValidationError(
-                    'A consulta não está agendada para ser cancelada.'
-                )
-            consulta.refresh_from_db()
-
-            excluir = _encerrar_eventos_google(consulta, versao=consulta.versao)
-            sincronizacao = Consulta.SyncStatusGoogleCalendar
-            Consulta.objects.filter(pk=consulta.pk).update(
-                google_sync_status=(
-                    sincronizacao.PENDENTE if excluir
-                    else sincronizacao.SINCRONIZADO
-                )
-            )
-            return True
-
-    except Consulta.DoesNotExist as exc:
-        raise ValidationError('Consulta indisponível para este psicólogo.') from exc
+        )
+        return True
 
 
 def _data_hora_local(data, hora):
@@ -425,6 +587,11 @@ def criar_horario_individual(*, profissional, data, hora):
 
     try:
         with transaction.atomic():
+            HorarioRemovido.objects.filter(
+                profissional=profissional,
+                data_hora=data_hora,
+            ).delete()
+
             # Um horário gerado pela grade passa a ser do profissional.
             adotados = Agenda.objects.filter(
                 profissional=profissional,
@@ -531,6 +698,11 @@ def criar_horarios_lote(
 
             if conflitos:
                 raise ValidationError(_mensagem_conflitos(conflitos))
+
+            HorarioRemovido.objects.filter(
+                profissional=profissional,
+                data_hora__in=horarios,
+            ).delete()
 
             LoteAgenda.objects.create(
                 profissional=profissional,
@@ -707,3 +879,245 @@ def inativar_paciente(*, profissional, paciente_id):
 
     except Paciente.DoesNotExist as exc:
         raise ValidationError('Paciente indisponível para este psicólogo.') from exc
+
+
+CAMPOS_EDITAVEIS_TRATAMENTO = (
+    'data_inicio', 'data_fim_prevista', 'frequencia', 'objetivo',
+)
+
+
+class TratamentoEncerrado(ValidationError):
+    """Tratamento encerrado e seus objetivos são somente leitura."""
+
+    def __init__(self):
+        super().__init__('Este tratamento está encerrado e é somente leitura.')
+
+
+class TratamentoDesatualizado(ValidationError):
+    """A versão enviada não é mais a atual."""
+
+    def __init__(self):
+        super().__init__(
+            'O tratamento foi alterado em outro acesso. '
+            'Confira os dados atuais e tente novamente.'
+        )
+
+
+class FalhaNaAuditoria(Exception):
+    """A trilha não pôde ser gravada: a alteração é desfeita (fail closed)."""
+
+
+def _bloquear_tratamento(profissional, tratamento_id):
+    """Bloqueia só o tratamento, resolvido no escopo do profissional.
+
+    Edição, encerramento e escrita de objetivos disputam esta mesma linha.
+    """
+    return Tratamento.objects.select_for_update(of=('self',)).get(
+        pk=tratamento_id, paciente__profissional=profissional
+    )
+
+
+def _auditar_tratamento(profissional, tratamento, acao, campos, correlation_id):
+    try:
+        RegistroAuditoria.objects.create(
+            profissional_id=profissional.pk,
+            entidade='tratamento',
+            registro_id=tratamento.pk,
+            acao=acao,
+            campos=campos,
+            correlation_id=correlation_id,
+        )
+    except DatabaseError as exc:
+        raise FalhaNaAuditoria from exc
+
+
+def _normalizado(valor):
+    # O navegador envia CRLF no textarea.
+    return valor.replace('\r\n', '\n') if isinstance(valor, str) else valor
+
+
+@transaction.atomic
+def atualizar_tratamento(*, profissional, tratamento_id, versao, dados, correlation_id):
+    """Grava os campos editáveis; devolve os nomes dos que mudaram.
+
+    `dados` já deve ter sido validado pelo formulário.
+    """
+    tratamento = _bloquear_tratamento(profissional, tratamento_id)
+    if not tratamento.ativo:
+        raise TratamentoEncerrado
+    if tratamento.versao != versao:
+        raise TratamentoDesatualizado
+
+    alterados = [
+        campo for campo in CAMPOS_EDITAVEIS_TRATAMENTO
+        if _normalizado(getattr(tratamento, campo)) != _normalizado(dados[campo])
+    ]
+    if not alterados: # nao altera versão nem audita
+        return alterados
+
+    for campo in alterados:
+        setattr(tratamento, campo, dados[campo])
+    tratamento.versao += 1
+    tratamento.save(update_fields=[*alterados, 'versao'])
+    _auditar_tratamento(
+        profissional, tratamento, RegistroAuditoria.Acao.EDICAO,
+        alterados, correlation_id,
+    )
+    return alterados
+
+
+@transaction.atomic
+def encerrar_tratamento(*, profissional, tratamento_id, versao, correlation_id):
+    """Encerra sem apagar nada. Devolve False se já estava encerrado."""
+    tratamento = _bloquear_tratamento(profissional, tratamento_id)
+    if not tratamento.ativo:
+        return False
+    if tratamento.versao != versao:
+        raise TratamentoDesatualizado
+
+    tratamento.ativo = False
+    tratamento.versao += 1
+    tratamento.save(update_fields=['ativo', 'versao'])
+    _auditar_tratamento(
+        profissional, tratamento, RegistroAuditoria.Acao.ENCERRAMENTO,
+        ['ativo'], correlation_id,
+    )
+    return True
+
+
+def _bloquear_tratamento_ativo(profissional, tratamento_id):
+    tratamento = _bloquear_tratamento(profissional, tratamento_id)
+    if not tratamento.ativo:
+        raise TratamentoEncerrado
+    return tratamento
+
+
+@transaction.atomic
+def cadastrar_objetivo(*, profissional, tratamento_id, descricao):
+    tratamento = _bloquear_tratamento_ativo(profissional, tratamento_id)
+    return ObjetivoTerapeutico.objects.create(
+        tratamento=tratamento, descricao=descricao
+    )
+
+
+@transaction.atomic
+def atualizar_status_objetivo(*, profissional, tratamento_id, objetivo_id, status, versao):
+    """Devolve False se o objetivo mudou desde a versão informada."""
+    tratamento = _bloquear_tratamento_ativo(profissional, tratamento_id)
+    return bool(tratamento.objetivos.filter(pk=objetivo_id, versao=versao).update(
+        status=status, versao=F('versao') + 1,
+    ))
+
+
+# ---------- US17: observações de consulta ----------
+
+ESCOPO_OBSERVACAO = 'registrar_observacao'
+
+
+class ConsultaIndisponivel(ValidationError):
+    """A consulta não existe ou não é deste profissional. A view responde 404."""
+
+
+class ConsultaNaoRealizada(ValidationError):
+    """Só consultas realizadas aceitam observações. A view responde 409."""
+
+    def __init__(self):
+        super().__init__(
+            'Só é possível registrar observações em consultas realizadas.'
+        )
+
+
+def _auditar_observacao(profissional, consulta, correlation_id):
+    """Grava quem incluiu observação em qual consulta. Nunca grava o texto."""
+    try:
+        RegistroAuditoria.objects.create(
+            profissional_id=profissional.pk,
+            entidade='consulta',
+            registro_id=consulta.pk,
+            acao=RegistroAuditoria.Acao.OBSERVACAO,
+            # Só os nomes dos campos gravados, sem valores.
+            campos=['tipo', 'observacao'],
+            correlation_id=correlation_id,
+        )
+    except DatabaseError as exc:
+        raise FalhaNaAuditoria from exc
+
+
+def _observacao_da_chave(profissional, chave, payload_hash):
+    registro = (
+        RequisicaoIdempotente.objects
+        .select_related('observacao')
+        .filter(profissional=profissional, escopo=ESCOPO_OBSERVACAO, chave=chave)
+        .first()
+    )
+    if registro is None:
+        return None
+    if not hmac.compare_digest(registro.payload_hash, payload_hash):
+        raise ChaveIdempotenciaReutilizada('Esta chave já foi usada com outros dados.')
+    return registro.observacao
+
+
+def registrar_observacao(
+    *, profissional, consulta_id, tipo, texto, correlation_id,
+    chave_idempotencia=None,
+):
+    """Inclui uma observação em consulta realizada. Devolve (observacao, criada).
+
+    A consulta é resolvida no escopo do profissional (RN01), bloqueada e tem o
+    status relido na mesma transação da gravação. A auditoria vai junto: se ela
+    falhar, a observação não é salva. `criada` é False quando a mesma
+    Idempotency-Key já havia registrado esta observação. A data de registro é
+    sempre a do servidor.
+    """
+    if tipo not in ObservacaoConsulta.Tipo.values:
+        raise ValidationError('Tipo de observação inválido.')
+    texto = _normalizado(texto)
+    if not texto or not texto.strip():
+        raise ValidationError('Informe o texto da observação.')
+
+    payload_hash = cifra.hash_idempotencia(consulta_id, tipo, texto)
+    if chave_idempotencia:
+        anterior = _observacao_da_chave(profissional, chave_idempotencia, payload_hash)
+        if anterior is not None:
+            return anterior, False
+
+    try:
+        with transaction.atomic():
+            registro = None
+            if chave_idempotencia:
+                # O índice único serializa envios simultâneos com a mesma chave.
+                registro = RequisicaoIdempotente.objects.create(
+                    profissional=profissional, escopo=ESCOPO_OBSERVACAO,
+                    chave=chave_idempotencia, payload_hash=payload_hash,
+                )
+
+            try:
+                consulta = Consulta.objects.select_for_update(of=('self',)).get(
+                    pk=consulta_id, paciente__profissional=profissional
+                )
+            except Consulta.DoesNotExist as exc:
+                raise ConsultaIndisponivel(
+                    'Consulta indisponível para este psicólogo.'
+                ) from exc
+            if consulta.status != Consulta.Status.REALIZADA:
+                raise ConsultaNaoRealizada
+
+            observacao = ObservacaoConsulta.objects.create(
+                consulta=consulta, tipo=tipo, observacao=texto,
+            )
+            _auditar_observacao(profissional, consulta, correlation_id)
+
+            if registro:
+                registro.observacao = observacao
+                registro.save(update_fields=['observacao'])
+            return observacao, True
+
+    except IntegrityError:
+        # Chave repetida em envios simultâneos: devolve o que o outro gravou.
+        if chave_idempotencia:
+            anterior = _observacao_da_chave(
+                profissional, chave_idempotencia, payload_hash
+            )
+            if anterior is not None:
+                return anterior, False
+        raise
