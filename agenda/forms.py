@@ -2,6 +2,7 @@ import re
 
 from django import forms
 from django.utils import timezone
+from .models import ObservacaoConsulta
 from .models import Agenda, Paciente, Tratamento, ObjetivoTerapeutico
 from .services import MAX_SEMANAS_LOTE, horarios_futuros
 from .models import Agenda, Consulta, Paciente, Tratamento, ObjetivoTerapeutico
@@ -429,3 +430,22 @@ class AgendaFiltroForm(forms.Form):
                 'ate', 'A data final não pode ser anterior à data inicial.'
             )
         return cleaned
+
+
+LIMITE_OBSERVACAO = 5000
+
+
+class ObservacaoForm(forms.Form):
+    """Tipo e texto. Consulta, profissional e data nunca vêm do formulário."""
+
+    tipo = forms.ChoiceField(
+        label='Tipo', choices=ObservacaoConsulta.Tipo.choices,
+    )
+    observacao = forms.CharField(
+        label='Observação', max_length=LIMITE_OBSERVACAO,
+        widget=forms.Textarea(attrs={'rows': 6}),
+    )
+
+    def clean_observacao(self):
+        # O navegador envia CRLF no textarea.
+        return self.cleaned_data['observacao'].replace('\r\n', '\n')

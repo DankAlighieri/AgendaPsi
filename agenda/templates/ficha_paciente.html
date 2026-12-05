@@ -108,6 +108,9 @@
                         <p>Nenhuma observação registrada.</p>
                     {% endif %}
                 {% endwith %}
+                {% if consulta.status == 'REALIZADA' %}
+                    <p><a href="{% url 'adicionarObservacao' consulta.pk %}">Adicionar observação</a></p>
+                {% endif %}
             </article>
         {% endfor %}
 

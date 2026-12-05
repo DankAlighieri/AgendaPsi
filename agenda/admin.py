@@ -75,6 +75,17 @@ class ObservacaoConsultaInline(admin.TabularInline):
     model = ObservacaoConsulta
     extra = 0
 
+    # Observação só entra pelo fluxo do sistema (validação, idempotência e
+    # auditoria) e, nesta versão, não é editada nem excluída.
+    def has_add_permission(self, request, obj=None):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
 
 class ObjetivoTerapeuticoInline(admin.TabularInline):
     model = ObjetivoTerapeutico
@@ -210,8 +221,18 @@ class AtividadeAdmin(admin.ModelAdmin):
 
 @admin.register(ObservacaoConsulta)
 class ObservacaoConsultaAdmin(admin.ModelAdmin):
-    list_display = ('consulta', 'tipo', 'observacao', 'data_registro')
+    # O texto clínico fica fora da listagem e a observação é só leitura.
+    list_display = ('consulta', 'tipo', 'data_registro')
     list_filter = ('tipo', 'data_registro')
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
 
 @admin.register(ObjetivoTerapeutico)

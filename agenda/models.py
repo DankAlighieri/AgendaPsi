@@ -5,6 +5,7 @@ from django.core.exceptions import ValidationError
 from django.core.validators import RegexValidator
 from django.utils import timezone
 from django.conf import settings
+from .cifra import TextoCifradoField
 
 class Profissional(models.Model):
     user = models.OneToOneField(
@@ -282,9 +283,11 @@ class ObservacaoConsulta(models.Model):
         default=Tipo.OUTRO
     )
 
-    observacao = models.TextField()
+    # Cifrado em repouso (RN05): veja agenda/cifra.py.
+    observacao = TextoCifradoField()
 
-    data_registro = models.DateTimeField(default=timezone.now)
+    # Definida pelo servidor; nenhum formulário a aceita.
+    data_registro = models.DateTimeField(default=timezone.now, editable=False)
 
     class Meta:
         db_table = 'observacao_consulta'
@@ -400,6 +403,11 @@ class RequisicaoIdempotente(models.Model):
         Consulta, on_delete=models.CASCADE, null=True, blank=True,
         related_name='+',
     )
+    # Observação criada por esta requisição (reenvio com a mesma chave).
+    observacao = models.ForeignKey(
+        ObservacaoConsulta, on_delete=models.CASCADE, null=True, blank=True,
+        related_name='+',
+    )
     criado_em = models.DateTimeField(default=timezone.now)
 
     class Meta:
@@ -447,6 +455,7 @@ class RegistroAuditoria(models.Model):
     class Acao(models.TextChoices):
         EDICAO = 'EDICAO', 'Edição'
         ENCERRAMENTO = 'ENCERRAMENTO', 'Encerramento'
+        OBSERVACAO = 'OBSERVACAO', 'Inclusão de observação'
 
     # Sem chaves estrangeiras: a trilha sobrevive aos registros que descreve.
     profissional_id = models.PositiveBigIntegerField('Profissional (id)')
