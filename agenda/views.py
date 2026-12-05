@@ -121,7 +121,6 @@ def index(req):
 
 @profissional_required
 def cadastroTratamento(req):
-    # ?paciente=<id> apenas pré-seleciona; o form só aceita pacientes do profissional.
     form = TratamentoFormCadastro(
         req.POST if req.method == "POST" else None,
         initial={"paciente": req.GET.get("paciente")},
@@ -129,9 +128,9 @@ def cadastroTratamento(req):
     )
 
     if req.method == "POST" and form.is_valid():
-        form.save()
+        tratamento = form.save()
         messages.success(req, "Tratamento cadastrado")
-        return redirect("cadastroTratamento")
+        return redirect("fichaPaciente", paciente_id=tratamento.paciente_id)
 
     return render(req, "cadastro.html", {
         "form": form,
@@ -355,7 +354,7 @@ def cadastroPaciente(req):
             paciente.save()
 
             messages.success(req, "Paciente cadastrado")
-            return redirect("cadastroPaciente")
+            return redirect("fichaPaciente", paciente_id=paciente.pk)
 
     return render(req, "cadastro.html", {
             "form": form,
@@ -381,7 +380,7 @@ def pacienteUpdate(req,paciente_id):
         try:
             form.save()
             messages.success(req, "Paciente atualizado")
-            return redirect("cadastroPaciente")
+            return redirect("fichaPaciente", paciente_id=paciente.pk)
         except ValidationError as exc:
             form.add_error(None, exc)
 

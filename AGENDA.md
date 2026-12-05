@@ -216,6 +216,12 @@ python manage.py changepassword email@exemplo.com
 Só nome e telefone são obrigatórios. CPF, e-mail e data de nascimento são
 opcionais, mas validados quando informados. O telefone precisa de DDD.
 
+Depois de salvar, o cadastro de paciente (`/cadastroPaciente`), a edição de
+paciente (`/pacientes/<id>/editar/`) e o cadastro de tratamento
+(`/tratamentos/novo/`) redirecionam para a ficha do paciente envolvido, com a
+mensagem de sucesso. Formulário inválido não redireciona: a página é exibida de
+novo com os erros.
+
 ## Exclusão e inativação de pacientes
 
 Em **Meus pacientes**, **Excluir** abre `/pacientes/<id>/excluir/`. O `GET`

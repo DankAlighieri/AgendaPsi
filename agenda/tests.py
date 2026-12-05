@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from django.apps import apps as django_apps
 from django.contrib.auth import get_user_model
+from django.contrib.messages import get_messages
 from django.core.exceptions import ValidationError
 from django.core.management import call_command
 from django.db import DatabaseError, IntegrityError, connection, transaction
@@ -113,6 +114,7 @@ class CadastroPacienteViewTest(TestCase):
         )
 
     def test_cadastrar_paciente_com_dados_validos(self):
+        """REDIR-C1: cadastro válido leva à ficha do paciente criado."""
         dados = {
             "nome": "Paciente Teste",
             "cpf": "52998224725",
@@ -126,7 +128,14 @@ class CadastroPacienteViewTest(TestCase):
             dados
         )
 
-        self.assertRedirects(response, reverse("cadastroPaciente"))
+        paciente = Paciente.objects.get(cpf="52998224725")
+        self.assertRedirects(
+            response, reverse("fichaPaciente", args=[paciente.pk])
+        )
+        self.assertIn(
+            "Paciente cadastrado",
+            [str(m) for m in get_messages(response.wsgi_request)],
+        )
 
         paciente = Paciente.objects.get(
             cpf="52998224725"
@@ -169,8 +178,10 @@ class CadastroPacienteViewTest(TestCase):
             },
         )
 
-        self.assertRedirects(response, reverse("cadastroPaciente"))
         paciente = Paciente.objects.get(cpf="11144477735")
+        self.assertRedirects(
+            response, reverse("fichaPaciente", args=[paciente.pk])
+        )
         self.assertEqual(paciente.profissional, outro_profissional)
 
     def test_nao_cadastrar_paciente_com_dados_invalidos(self):
@@ -356,6 +367,7 @@ class CadastroTratamentoViewTest(TestCase):
         )
 
     def test_cadastra_tratamento_com_dados_validos(self):
+        """REDIR-C2: cadastro válido leva à ficha do paciente do tratamento."""
         response = self.client.post(reverse("cadastroTratamento"), {
             "paciente": self.paciente.pk,
             "data_inicio": "2026-11-27",
@@ -364,7 +376,13 @@ class CadastroTratamentoViewTest(TestCase):
             "objetivo": "Reduzir sintomas",
         })
 
-        self.assertRedirects(response, reverse("cadastroTratamento"))
+        self.assertRedirects(
+            response, reverse("fichaPaciente", args=[self.paciente.pk])
+        )
+        self.assertIn(
+            "Tratamento cadastrado",
+            [str(m) for m in get_messages(response.wsgi_request)],
+        )
         tratamento = Tratamento.objects.get()
         self.assertEqual(tratamento.paciente, self.paciente)
         self.assertEqual(tratamento.frequencia, Tratamento.Frequencia.SEMANAL)
@@ -1596,8 +1614,10 @@ class PacienteOpcionaisTests(TestCase):
         response = self.client.post(
             reverse('cadastroPaciente'), {'nome': 'P', 'telefone': '(87) 99999-9999'},
         )
-        self.assertRedirects(response, reverse('cadastroPaciente'))
         paciente = Paciente.objects.get()
+        self.assertRedirects(
+            response, reverse('fichaPaciente', args=[paciente.pk])
+        )
         self.assertEqual((paciente.cpf, paciente.email, paciente.data_nascimento), ('', '', None))
 
     def test_telefone_e_nascimento_invalidos(self):
@@ -1703,9 +1723,16 @@ class PacienteUpdateViewTests(TestCase):
         self.assertEqual(response.context['form']['nome'].value(), 'Paciente inicial')
 
     def test_post_atualiza_o_paciente_existente(self):
+        """REDIR-C3: edição válida leva à ficha do paciente editado."""
         response = self.client.post(self.url(), self.dados_validos())
 
-        self.assertRedirects(response, reverse('cadastroPaciente'))
+        self.assertRedirects(
+            response, reverse('fichaPaciente', args=[self.paciente.pk])
+        )
+        self.assertIn(
+            'Paciente atualizado',
+            [str(m) for m in get_messages(response.wsgi_request)],
+        )
         self.assertEqual(Paciente.objects.count(), 2)
         self.paciente.refresh_from_db()
         self.assertEqual(self.paciente.nome, 'Paciente atualizado')
@@ -3132,3 +3159,47 @@ class ConsultaFichaPacienteViewTests(TestCase):
         self.assertEqual(response.status_code, 503)
         self.assertNotContains(response, 'Paciente Ficha', status_code=503)
         self.assertTemplateNotUsed(response, 'ficha_paciente.html')
+
+
+class RedirecionamentoPosCadastroInvalidoTests(TestCase):
+    def setUp(self):
+        self.profissional = criar_profissional('redir', '0212345')
+        self.client.force_login(self.profissional.user)
+        self.paciente = Paciente.objects.create(
+            profissional=self.profissional,
+            nome='Paciente Redir',
+            telefone='(87) 99999-0000',
+        )
+
+    def test_cadastro_de_paciente_invalido_reexibe_formulario(self):
+        """REDIR-C4: cadastro de paciente inválido não redireciona."""
+        response = self.client.post(reverse('cadastroPaciente'), {'nome': ''})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, 'cadastro.html')
+        self.assertTrue(response.context['form'].errors)
+        self.assertEqual(Paciente.objects.count(), 1)
+
+    def test_cadastro_de_tratamento_invalido_reexibe_formulario(self):
+        """REDIR-C4: cadastro de tratamento inválido não redireciona."""
+        response = self.client.post(
+            reverse('cadastroTratamento'), {'paciente': self.paciente.pk},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, 'cadastro.html')
+        self.assertTrue(response.context['form'].errors)
+        self.assertFalse(Tratamento.objects.exists())
+
+    def test_edicao_de_paciente_invalida_reexibe_formulario(self):
+        """REDIR-C4: edição de paciente inválida não redireciona."""
+        response = self.client.post(
+            reverse('pacienteUpdate', args=[self.paciente.pk]),
+            {'nome': '', 'telefone': ''},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, 'cadastro.html')
+        self.assertTrue(response.context['form'].errors)
+        self.paciente.refresh_from_db()
+        self.assertEqual(self.paciente.nome, 'Paciente Redir')
