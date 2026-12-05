@@ -4,9 +4,9 @@ import logging
 from django.db import DatabaseError
 from django.db.models import ProtectedError
 from django.http import HttpResponse, HttpResponseBadRequest
-from .forms import ConsultaForm, HorarioIndividualForm, HorariosLoteForm, PacienteFormCadastro, TratamentoFormCadastro,PacienteFormUpdate, GestaoObjetivosForm, StatusObjetivoForm, RemarcacaoForm
+from .forms import ConsultaForm, HorarioIndividualForm, HorariosLoteForm, PacienteFormCadastro, TratamentoFormCadastro,PacienteFormUpdate, GestaoObjetivosForm, StatusObjetivoForm, RemarcacaoForm, AgendaFiltroForm
 from .models import AcessoFichaPaciente, Agenda, Consulta, Tratamento, Paciente
-from .services import agendar_consulta, criar_horario_individual, criar_horarios_lote, horarios_futuros, intervalo_semana, agrupar_por_dia, ChaveIdempotenciaReutilizada, ConflitoAgendamento, agendamento_ja_processado, remarcar_consulta, ConsultaDesatualizada, cancelar_consulta
+from .services import agendar_consulta, criar_horario_individual, criar_horarios_lote, horarios_futuros, intervalo_semana, intervalo_mes, intervalo_periodo, consultas_do_profissional, agrupar_por_dia, ChaveIdempotenciaReutilizada, ConflitoAgendamento, agendamento_ja_processado, remarcar_consulta, ConsultaDesatualizada, cancelar_consulta
 from .services import PacienteComRegistrosClinicos, excluir_paciente, inativar_paciente, registros_clinicos
 from .services import HorarioComConsulta, remover_horario as remover_horario_service
 from .forms import TratamentoFormEdicao, VersaoForm
@@ -20,28 +20,91 @@ from django.views.decorators.http import require_POST
 from django.core.paginator import Paginator
 from django.utils import timezone
 from django.db.models import Exists, OuterRef
+from urllib.parse import urlencode
 
 logger = logging.getLogger(__name__)
 
+PARAMETROS_FILTRO = ('status', 'paciente', 'de', 'ate')
+POR_PAGINA_AGENDA = 20
+
+
 def _renderizar_agenda(req):
     profissional = req.profissional
-    segunda, inicio, fim = intervalo_semana(req.GET.get('semana'))
-    horarios = list(horarios_futuros(profissional).filter(
-        data_hora__gte=inicio, data_hora__lt=fim
-    ))
+    visao = 'mensal' if req.GET.get('visao') == 'mensal' else 'semanal'
+
+    form = AgendaFiltroForm(req.GET, profissional=profissional)
+    valido = form.is_valid()
+    dados = form.cleaned_data if valido else {}
+    periodo = bool(dados.get('de') or dados.get('ate'))
+
+    segunda, inicio_semana, fim_semana = intervalo_semana(req.GET.get('semana'))
+    primeiro_mes, inicio_mes, fim_mes = intervalo_mes(req.GET.get('mes'))
+
+    if periodo:
+        inicio, fim = intervalo_periodo(dados.get('de'), dados.get('ate'))
+    elif visao == 'mensal':
+        inicio, fim = inicio_mes, fim_mes
+    else:
+        inicio, fim = inicio_semana, fim_semana
+
+    # A grade de horários só faz sentido na semana, sem período customizado.
+    mostrar_grade = visao == 'semanal' and not periodo
+    horarios = []
+    if mostrar_grade:
+        horarios = list(horarios_futuros(profissional).filter(
+            data_hora__gte=inicio_semana, data_hora__lt=fim_semana
+        ))
+
+    if valido:
+        consultas = consultas_do_profissional(
+            profissional,
+            inicio=inicio, fim=fim,
+            status=dados.get('status') or None,
+            paciente=dados.get('paciente'),
+        )
+    else:
+        # Filtro inválido (ex.: paciente de outro profissional): sem dados.
+        consultas = Consulta.objects.none()
+
+    pagina = Paginator(consultas, POR_PAGINA_AGENDA).get_page(
+        req.GET.get('page')
+    )
+
+    filtros_ativos = {
+        chave: req.GET[chave] for chave in PARAMETROS_FILTRO
+        if req.GET.get(chave)
+    }
+    parametros = urlencode({
+        'visao': visao,
+        'semana': segunda.isoformat(),
+        'mes': primeiro_mes.strftime('%Y-%m'),
+        **filtros_ativos,
+    })
+
+    mes_anterior = (primeiro_mes - timedelta(days=1)).replace(day=1)
+    proximo_mes = (primeiro_mes + timedelta(days=32)).replace(day=1)
 
     return render(req, 'agenda.html', {
         'profissional': profissional,
+        'form': form,
+        'visao': visao,
+        'periodo': periodo,
+        'periodo_de': dados.get('de'),
+        'periodo_ate': dados.get('ate'),
+        'mostrar_grade': mostrar_grade,
+        'filtros': urlencode(filtros_ativos),
+        'parametros': parametros,
         'horarios': horarios,
         'dias': agrupar_por_dia(horarios),
-        'consultas':Consulta.objects.filter(
-            paciente__profissional=profissional,
-            data_hora__gte=inicio, data_hora__lt=fim,
-        ).select_related('paciente').order_by('data_hora'),
+        'consultas': consultas,
+        'pagina': pagina,
         'inicio_semana': segunda,
         'fim_semana': segunda + timedelta(days=6),
         'semana_anterior': segunda - timedelta(weeks=1),
         'proxima_semana': segunda + timedelta(weeks=1),
+        'mes_atual': primeiro_mes,
+        'mes_anterior': mes_anterior,
+        'proximo_mes': proximo_mes,
     })
 
 @profissional_required

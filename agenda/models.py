@@ -192,6 +192,12 @@ class Consulta(models.Model):
                 name='consulta_ativa_por_horario',
             ),
         ]
+        indexes = [
+                    models.Index(
+                        fields=['paciente', 'data_hora', 'status'],
+                        name='consulta_pac_data_status_idx',
+                    ),
+        ]
 
     def clean(self):
         super().clean()

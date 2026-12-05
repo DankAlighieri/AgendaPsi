@@ -100,6 +100,56 @@ def intervalo_semana(valor):
     )
     return segunda, inicio, fim
 
+def intervalo_mes(valor):
+    """Mês de `valor` ("YYYY-MM") no fuso local: (primeiro dia, início, fim)."""
+    hoje = timezone.localdate()
+    try:
+        ano, mes = (int(parte) for parte in valor.split('-'))
+        primeiro = date(ano, mes, 1)
+    except (AttributeError, TypeError, ValueError):
+        primeiro = hoje.replace(day=1)
+
+    if abs((primeiro - hoje).days) > 730:
+        primeiro = hoje.replace(day=1)
+
+    proximo = (primeiro + timedelta(days=32)).replace(day=1)
+    inicio = timezone.make_aware(datetime.combine(primeiro, time.min))
+    fim = timezone.make_aware(datetime.combine(proximo, time.min))
+    return primeiro, inicio, fim
+
+
+def intervalo_periodo(de, ate):
+    """Período por datas locais, com `ate` inclusivo. Qualquer ponta pode faltar."""
+    inicio = (
+        timezone.make_aware(datetime.combine(de, time.min)) if de else None
+    )
+    fim = (
+        timezone.make_aware(
+            datetime.combine(ate + timedelta(days=1), time.min)
+        )
+        if ate else None
+    )
+    return inicio, fim
+
+
+def consultas_do_profissional(
+    profissional, *, inicio=None, fim=None, status=None, paciente=None,
+):
+    """Consultas dos pacientes do profissional, lidas só do banco local.
+
+    O filtro por profissional está no queryset base. Início é inclusivo e fim
+    é exclusivo. A ordem (data_hora, pk) mantém a paginação estável.
+    """
+    consultas = Consulta.objects.filter(paciente__profissional=profissional)
+    if inicio is not None:
+        consultas = consultas.filter(data_hora__gte=inicio)
+    if fim is not None:
+        consultas = consultas.filter(data_hora__lt=fim)
+    if status:
+        consultas = consultas.filter(status=status)
+    if paciente is not None:
+        consultas = consultas.filter(paciente=paciente)
+    return consultas.select_related('paciente').order_by('data_hora', 'pk')
 
 def agrupar_por_dia(horarios):
     """Agrupa horários, já ordenados e anotados com `reservado`, por dia local."""
