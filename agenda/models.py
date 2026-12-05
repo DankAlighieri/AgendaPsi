@@ -349,6 +349,7 @@ class OutboxEvent(models.Model):
         ANULADO = 'ANULADO', 'Anulado'
 
     tipo = models.CharField(max_length=20, choices=Tipo.choices)
+    correlation_id = models.UUIDField(default=uuid4, editable=False, db_index=True)
     # SET_NULL: o pedido de exclusão no Google precisa sobreviver à consulta.
     consulta = models.ForeignKey(
         Consulta, on_delete=models.SET_NULL, null=True, blank=True,

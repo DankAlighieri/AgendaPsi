@@ -441,9 +441,12 @@ Sem `--senha`, os profissionais criados não conseguem entrar.
 
 ## Google Calendar
 
-`integracoes` implementa a autorização OAuth do Google Calendar.
+`integracoes` implementa a autorização OAuth do Google Calendar e a tela de
+gerenciamento em `/integracoes/google/`. O perfil e a navegação da agenda levam
+a essa tela; a conexão e a desconexão continuam usando os endpoints próprios.
 `GoogleCredencial` guarda o refresh token cifrado e os escopos autorizados.
-O perfil oferece os botões para iniciar e revogar a conexão.
+O callback retorna à tela de gerenciamento e apresenta uma página explicativa
+se o estado OAuth não puder ser validado.
 
 Configure `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI` e
 `TOKEN_ENCRYPTION_KEY` no ambiente. O redirect URI precisa ser idêntico ao
@@ -483,13 +486,27 @@ autorizado no cliente OAuth do Google Cloud.
    Essa exceção é apenas para desenvolvimento local; em produção use HTTPS e
    não defina `OAUTHLIB_INSECURE_TRANSPORT`.
 6. Cadastre ou use um profissional do AgendaPsi, entre no sistema, abra
-   `/updatePerfil` e clique em **Conectar Google Calendar**. Autorize o acesso
-   com a conta Google adicionada como usuário de teste.
+   `/integracoes/google/` (também acessível pelo perfil e pela navegação) e
+   clique em **Conectar Google Calendar**. Autorize o acesso com a conta Google
+   adicionada como usuário de teste.
 
-A autorização e a revogação estão implementadas, mas a sincronização de eventos
-de consultas com o Calendar ainda não está. `Consulta.google_event_id` e a
-outbox existente dão suporte ao trabalho futuro. A sincronização deverá ocorrer
-após a confirmação da transação local e tratar falhas e novas tentativas.
+A autorização, a outbox e o worker de sincronização estão implementados.
+As operações locais de criar, remarcar, cancelar e excluir consulta gravam
+eventos na outbox dentro da mesma transação; após o commit, cada evento recebe
+uma tentativa imediata de sincronização sem poder desfazer a operação local.
+Execute o worker periodicamente para retries e pendências:
+
+```powershell
+.\.venv\Scripts\python.exe manage.py process_google_outbox
+```
+
+O worker usa o `google_event_id` determinístico para evitar duplicações,
+preserva a consulta quando a API falha, aplica retries com backoff e mantém
+eventos em ordem por versão. Para tentar novamente falhas definitivas:
+
+```powershell
+.\.venv\Scripts\python.exe manage.py process_google_outbox --reprocessar-falhas
+```
 
 ## Verificar
 
