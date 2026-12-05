@@ -1,0 +1,9 @@
+{% extends 'base_agenda.html' %}
+
+{% block title %}Falha na conexão com Google Calendar{% endblock %}
+
+{% block content %}
+<h1>Não foi possível validar a conexão</h1>
+<p>O retorno do Google não corresponde à solicitação iniciada. Por segurança, nenhuma credencial foi alterada.</p>
+<p><a href="{% url 'google_calendar' %}">Voltar à integração Google Calendar</a></p>
+{% endblock %}

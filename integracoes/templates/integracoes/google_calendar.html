@@ -1,0 +1,26 @@
+{% extends 'base_agenda.html' %}
+
+{% block title %}Integração Google Calendar{% endblock %}
+
+{% block content %}
+<h1>Integração Google Calendar</h1>
+<p>Olá, {{ profissional.nome }}. Gerencie aqui a conexão da sua agenda.</p>
+
+<section class="aviso" aria-labelledby="google-calendar-status">
+    <h2 id="google-calendar-status">Status da conexão</h2>
+    {% if google_conectado %}
+        <p>Google Calendar conectado. Os eventos das consultas são sincronizados em segundo plano.</p>
+        <form method="post" action="{% url 'google_desconectar' %}">
+            {% csrf_token %}
+            <button class="perigo" type="submit">Desconectar Google Calendar</button>
+        </form>
+    {% else %}
+        <p>Conecte sua conta Google para sincronizar os eventos da agenda.</p>
+        <form method="get" action="{% url 'google_conectar' %}">
+            <button type="submit">Conectar Google Calendar</button>
+        </form>
+    {% endif %}
+</section>
+
+<p><a href="{% url 'updatePerfilProfissional' %}">Voltar ao perfil</a></p>
+{% endblock %}

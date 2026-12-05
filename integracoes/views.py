@@ -1,6 +1,5 @@
 import requests
 from django.contrib import messages
-from django.http import HttpResponseBadRequest
 from django.shortcuts import redirect, render
 from django.views.decorators.http import require_POST
 
@@ -9,7 +8,17 @@ from .models import GoogleCredencial
 from .cifra import cifrar, decifrar
 from .google_oauth import criar_flow
 
-# Create your views here.
+
+@profissional_required
+def google_calendario(request):
+    return render(request, 'integracoes/google_calendar.html', {
+        'profissional': request.profissional,
+        'google_conectado': GoogleCredencial.objects.filter(
+            profissional=request.profissional
+        ).exists(),
+    })
+
+
 @profissional_required
 def google_conectar(request):
     flow = criar_flow()
@@ -27,17 +36,19 @@ def google_callback(request):
         or state != request.GET.get('state')
         or not code_verifier
     ):
-        return HttpResponseBadRequest('Requisição inválida.')
+        return render(
+            request, 'integracoes/google_callback_error.html', status=400
+        )
     if 'error' in request.GET:  # o usuário negou o acesso
         messages.error(request, 'A conexão com o Google Agenda não foi autorizada.')
-        return redirect('updatePerfilProfissional')
+        return redirect('google_calendar')
 
     flow = criar_flow(state=state, code_verifier=code_verifier)
     flow.fetch_token(authorization_response=request.build_absolute_uri())
     creds = flow.credentials
     if not creds.refresh_token:
         messages.error(request, 'O Google não devolveu a autorização. Tente de novo.')
-        return redirect('updatePerfilProfissional')
+        return redirect('google_calendar')
 
     GoogleCredencial.objects.update_or_create(
         profissional=request.profissional,
@@ -47,7 +58,7 @@ def google_callback(request):
         },
     )
     messages.success(request, 'Google Agenda conectado.')
-    return redirect('updatePerfilProfissional')
+    return redirect('google_calendar')
 
 @profissional_required
 @require_POST
@@ -60,4 +71,5 @@ def google_desconectar(request):
         except requests.RequestException:
             pass  # mesmo se a revogação falhar, remova a credencial local
         cred.delete()
-    return redirect('updatePerfilProfissional')
+    messages.success(request, 'Google Calendar desconectado.')
+    return redirect('google_calendar')

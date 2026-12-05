@@ -376,6 +376,7 @@ class PerfilTests(TestCase):
         response = self.client.get(self.url)
         self.assertContains(response, 'Conectar Google Calendar')
         self.assertContains(response, f'action="{reverse("google_conectar")}"')
+        self.assertContains(response, f'href="{reverse("google_calendar")}"')
 
         GoogleCredencial.objects.create(
             profissional=self.ana,
