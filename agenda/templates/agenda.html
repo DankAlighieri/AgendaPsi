@@ -96,6 +96,11 @@
         <td>
         {% if consulta.status == 'AGENDADA' %}
             <a href="{% url 'remarcacaoConsulta' consulta.pk %}">Remarcar</a>
+            <form method="post" action="{% url 'realizacaoConsulta' consulta.pk %}">
+                {% csrf_token %}
+                <input type="hidden" name="semana" value="{{ consulta.data_hora|date:'Y-m-d' }}">
+                <button type="submit">Marcar realizada</button>
+            </form>
             <details class="cancelar">
                 <summary>Cancelar</summary>
                 <form method="post" action="{% url 'cancelamentoConsulta' consulta.pk %}">
@@ -105,6 +110,8 @@
                     <button type="submit" class="perigo">Confirmar cancelamento</button>
                 </form>
             </details>
+        {% elif consulta.status == 'REALIZADA' %}
+            <a href="{% url 'fichaPaciente' consulta.paciente_id %}">Registrar atividades e observações</a>
         {% endif %}
         </td>
     </tr>
@@ -112,6 +119,14 @@
     </tbody>
 </table>
 </div>
+
+{% if not filtros and not periodo and visao == 'semanal' and not pagina.object_list %}
+<p>
+    <a href="?semana={{ proxima_semana|date:'Y-m-d' }}">Ver próxima semana</a>
+    |
+    <a href="?visao=mensal&amp;mes={{ mes_atual|date:'Y-m' }}">Ver mês atual</a>
+</p>
+{% endif %}
 
 {% if pagina.paginator.num_pages > 1 %}
 <p class="paginacao">

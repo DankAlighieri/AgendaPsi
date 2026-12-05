@@ -1,7 +1,7 @@
 # PostgreSQL para desenvolvimento local. Escuta só em 127.0.0.1.
 #   docker compose up -d db
 # DATABASE_URL correspondente:
-#   postgresql://agendapsi:agendapsi_dev@127.0.0.1:5432/agendapsi
+#   postgresql://agendapsi:agendapsi_dev@127.0.0.1:5434/agendapsi
 services:
   db:
     image: postgres:17
@@ -10,7 +10,7 @@ services:
       POSTGRES_USER: agendapsi
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-agendapsi_dev}
     ports:
-      - "127.0.0.1:5433:5432"
+      - "127.0.0.1:5434:5432"
     volumes:
       - agendapsi_pgdata:/var/lib/postgresql/data
     healthcheck:

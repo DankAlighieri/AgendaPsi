@@ -81,7 +81,7 @@ Banco local com Docker (o Docker Desktop precisa estar aberto):
 
 ```powershell
 docker compose up -d db
-$env:DATABASE_URL = "postgresql://agendapsi:agendapsi_dev@127.0.0.1:5433/agendapsi"
+$env:DATABASE_URL = "postgresql://agendapsi:agendapsi_dev@127.0.0.1:5434/agendapsi"
 .\venv\Scripts\python.exe manage.py migrate
 ```
 
@@ -323,6 +323,19 @@ Na tabela **Consultas** da agenda, **Remarcar** abre
 - um evento `UPDATE_EVENT` é gravado na outbox com a nova versão. Quem processar
   a fila deve aplicar os eventos de cada consulta em ordem de versão e criar o
   evento no Google se ele ainda não existir.
+
+## Realização e registro clínico
+
+Na agenda, **Marcar realizada** muda uma consulta de `AGENDADA` para
+`REALIZADA`. A operação é idempotente: repetir a marcação não altera o histórico
+nem gera erro. Consultas canceladas não podem ser realizadas. A mudança usa uma
+atualização condicional por status, então uma realização e um cancelamento
+simultâneos têm um único vencedor.
+
+Após a realização, a ficha do paciente permite registrar atividades e
+observações para aquela consulta. O servidor valida o status novamente dentro
+de uma transação e bloqueia a consulta durante o registro; consultas agendadas
+ou canceladas não aceitam novos registros clínicos.
 
 ## Cancelamento
 
