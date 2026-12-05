@@ -215,3 +215,6 @@ CSRF_COOKIE_SECURE = not DEBUG
 
 LOGIN_URL = "login"
 LOGIN_REDIRECT_URL = "index"
+
+# Link de redefinição de senha vale 1 hora (US25; o padrão do Django é 3 dias).
+PASSWORD_RESET_TIMEOUT = 60 * 60

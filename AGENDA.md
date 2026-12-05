@@ -43,7 +43,7 @@ configuração.
 | Aplicação | Conteúdo |
 | --- | --- |
 | `agenda` | Domínio: pacientes, horários, consultas, registro clínico e tratamentos. Guarda **todos os modelos**, inclusive `Profissional` e `CadastroPendente`, e o decorator `profissional_required` (`agenda/decorators.py`). |
-| `contas` | Conta do profissional: cadastro com confirmação de e-mail (`contas/cadastro.py`), login, logout e edição de perfil. Não tem modelos nem migrações. |
+| `contas` | Conta do profissional: cadastro com confirmação de e-mail (`contas/cadastro.py`), login, logout, recuperação de senha e edição de perfil. Não tem modelos nem migrações. |
 | `integracoes` | Integrações externas. Atualmente concentra o OAuth do Google Calendar, as views de conectar/callback/desconectar e o modelo `GoogleCredencial`, com migration própria. |
 
 `contas` e `integracoes` dependem de `agenda` para o profissional e o decorator
@@ -133,6 +133,37 @@ Com Gmail: ative a verificação em duas etapas, gere uma senha de app em
 | `DEFAULT_FROM_EMAIL` | Remetente |
 
 Para testar: `python manage.py sendtestemail destino@exemplo.com`.
+
+## Recuperação de senha
+
+O link "Esqueci minha senha", na tela de login, leva ao pedido de redefinição.
+São as views do Django, na aplicação `contas`, com os nomes de rota padrão:
+
+| Caminho | Nome | Tela |
+| --- | --- | --- |
+| `/senha/recuperar/` | `password_reset` | Pedido: informa o e-mail |
+| `/senha/recuperar/enviado/` | `password_reset_done` | "Se o e-mail estiver cadastrado, enviaremos um link." |
+| `/senha/redefinir/<uid>/<token>/` | `password_reset_confirm` | Nova senha e confirmação |
+
+- A resposta ao pedido é sempre a mesma mensagem genérica, exista ou não a
+  conta. Assim, a tela não revela quais e-mails estão cadastrados.
+- Só usuários **com profissional** recebem o link; um superusuário do Admin não
+  é recuperado por aqui. O e-mail é comparado sem diferenciar maiúsculas.
+- Contas sem senha utilizável também recebem o link: abrir o e-mail comprova a
+  posse da conta.
+- O link vale **1 hora** (`PASSWORD_RESET_TIMEOUT`) e só pode ser usado uma vez.
+  Link expirado, usado ou adulterado mostra a explicação e oferece um novo
+  pedido.
+- A nova senha passa pelos mesmos validadores do cadastro
+  (`AUTH_PASSWORD_VALIDATORS`). Depois da troca, o profissional vai para o
+  login com "Senha redefinida. Entre com a nova senha.", e as sessões abertas
+  em outros navegadores deixam de valer.
+- Se o envio do e-mail falhar, a resposta não muda. O log registra só o id do
+  usuário e o tipo do erro, sem destinatário, link ou traceback.
+- Não há limite de pedidos por e-mail ou IP (risco conhecido).
+
+O link usa o host da requisição, que o `ALLOWED_HOSTS` restringe. Em produção,
+ele precisa ter o domínio real.
 
 ## Acesso e isolamento
 

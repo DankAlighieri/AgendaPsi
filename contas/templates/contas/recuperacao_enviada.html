@@ -1,0 +1,6 @@
+{% extends "cadastro.html" %}
+
+{% block formulario %}
+    <p>O link vale por 1 hora. Se não encontrar o e-mail, confira a caixa de spam.</p>
+    <p><a href="{% url 'password_reset' %}">Pedir outro link</a></p>
+{% endblock %}
