@@ -1,0 +1,14 @@
+{% extends "cadastro.html" %}
+
+{% block formulario %}
+    {% if validlink %}
+        <form method="POST">
+            {% csrf_token %}
+            {{ form }}
+            <button type="submit">{{ texto_botao }}</button>
+        </form>
+    {% else %}
+        <p>O link de redefinição é inválido ou expirou. Ele vale por 1 hora e só pode ser usado uma vez.</p>
+        <p><a href="{% url 'password_reset' %}">Pedir um novo link</a></p>
+    {% endif %}
+{% endblock %}

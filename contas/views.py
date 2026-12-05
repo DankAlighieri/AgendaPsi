@@ -1,8 +1,11 @@
 from django.contrib import messages
 from django.contrib.auth import authenticate, login, logout
+from django.contrib.auth.views import (
+    PasswordResetConfirmView, PasswordResetDoneView, PasswordResetView,
+)
 from django.core.exceptions import ValidationError
 from django.shortcuts import redirect, render
-from django.urls import reverse
+from django.urls import reverse, reverse_lazy
 from django.utils.http import url_has_allowed_host_and_scheme
 from django.views.decorators.http import require_POST
 
@@ -16,7 +19,7 @@ from .cadastro import (
 )
 from .forms import (
     CodigoConfirmacaoForm, LoginForm, ProfissionalFormCadastro,
-    ProfissionalFormUpdate,
+    ProfissionalFormUpdate, RecuperacaoSenhaForm,
 )
 
 SESSAO_CADASTRO = "cadastro_pendente"
@@ -151,3 +154,46 @@ def logoutProfissional(req):
     logout(req)
     messages.success(req, "Você saiu da sua conta.")
     return redirect("login")
+
+
+_VOLTAR_AO_LOGIN = {"link_url": reverse_lazy("login"), "link_texto": "Voltar ao login"}
+
+
+class RecuperacaoSenhaView(PasswordResetView):
+    form_class = RecuperacaoSenhaForm
+    template_name = "contas/recuperacao_senha.html"
+    email_template_name = "contas/emails/redefinicao_senha.txt"
+    subject_template_name = "contas/emails/redefinicao_senha_assunto.txt"
+    extra_context = {
+        **_VOLTAR_AO_LOGIN,
+        "titulo": "Esqueci minha senha",
+        "subtitulo": "Informe o e-mail da sua conta para receber um link de redefinição.",
+        "texto_botao": "Enviar link",
+    }
+
+
+class RecuperacaoEnviadaView(PasswordResetDoneView):
+    template_name = "contas/recuperacao_enviada.html"
+    extra_context = {
+        **_VOLTAR_AO_LOGIN,
+        "titulo": "Verifique seu e-mail",
+        "subtitulo": "Se o e-mail estiver cadastrado, enviaremos um link.",
+    }
+
+
+class RedefinicaoSenhaView(PasswordResetConfirmView):
+    # Sem post_reset_login: a troca de senha encerra as outras sessões e o
+    # profissional entra de novo pelo login (D5).
+    template_name = "contas/redefinicao_senha.html"
+    success_url = reverse_lazy("login")
+    extra_context = {
+        **_VOLTAR_AO_LOGIN,
+        "titulo": "Nova senha",
+        "subtitulo": "Escolha a nova senha da sua conta.",
+        "texto_botao": "Redefinir senha",
+    }
+
+    def form_valid(self, form):
+        resposta = super().form_valid(form)
+        messages.success(self.request, "Senha redefinida. Entre com a nova senha.")
+        return resposta
