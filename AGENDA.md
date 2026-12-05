@@ -53,6 +53,21 @@ para `contas` é só por nome de URL (`login`, `logout`,
 separação. Os templates de `contas` ficam em `contas/templates/contas/`, para
 não colidir com os da `agenda`.
 
+## Interface
+
+As telas usam `django.contrib.humanize` (requisito RO07, junto com o framework
+de mensagens e a paginação):
+
+| Tela | Exibição |
+| --- | --- |
+| Agenda: título de cada dia | "hoje", "amanhã" ou "ontem"; os demais dias continuam como "Segunda-feira, 07/12" |
+| Agenda e ficha: data da consulta | "hoje às 14:00", "amanhã às 09:00"; os demais dias continuam como "07/12/2026 às 14:00" |
+| Ficha: observações | tempo relativo ("5 minutos atrás"), com a data completa no `title` (ao passar o mouse) |
+| Lista de pacientes: total | separador de milhar ("1.234") |
+
+A humanização complementa a data, sem escondê-la. Campos de formulário, as
+telas de horários e as datas de nascimento continuam com a data exata.
+
 ## Banco de dados
 
 O projeto usa PostgreSQL (requisito RO06). A conexão vem da variável

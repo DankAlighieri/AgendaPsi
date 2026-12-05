@@ -10,8 +10,10 @@ from uuid import uuid4
 from django.apps import apps as django_apps
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
-from django.db import IntegrityError, transaction
-from django.test import Client, TestCase
+from django.core.management import call_command
+from django.db import DatabaseError, IntegrityError, connection, transaction
+from django.db.models import ProtectedError
+from django.test import Client, TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.urls import reverse
 from django.utils import timezone
 
@@ -19,13 +21,17 @@ from .forms import (
     ConsultaForm,
     HorariosLoteForm,
     PacienteFormCadastro,
+    PacienteFormUpdate,
     TratamentoFormCadastro,
 )
 from .models import (
     AcessoFichaPaciente,
     Agenda,
+    Atividade,
     Consulta,
     HorarioRemovido,
+    ObjetivoTerapeutico,
+    ObservacaoConsulta,
     OutboxEvent,
     Paciente,
     Profissional,
@@ -36,29 +42,21 @@ from .services import (
     MAX_SEMANAS_LOTE,
     ChaveIdempotenciaReutilizada,
     ConflitoAgendamento,
+    ConsultaDesatualizada,
     HorarioComConsulta,
+    PacienteComRegistrosClinicos,
     agendar_consulta,
+    cancelar_consulta,
     criar_horario_individual,
     criar_horarios_lote,
+    excluir_paciente,
     google_event_id_para,
+    horarios_futuros,
     horarios_padrao,
+    inativar_paciente,
+    remarcar_consulta,
     remover_horario,
 )
-from .models import Profissional, Paciente
-from .forms import (
-    ConsultaForm,
-    PacienteFormCadastro,
-    PacienteFormUpdate,
-    TratamentoFormCadastro
-)
-from .models import Agenda, Consulta, ObjetivoTerapeutico, Paciente, Profissional, Tratamento
-from .services import agendar_consulta, horarios_futuros, horarios_padrao
-from .services import ConsultaDesatualizada, cancelar_consulta, remarcar_consulta
-from agenda.models import Paciente
-from agenda.views import cadastroPaciente
-from django.db.models import ProtectedError
-from .models import Atividade, ObservacaoConsulta
-from .services import PacienteComRegistrosClinicos, excluir_paciente, inativar_paciente
 
 
 SENHA_TESTE = 'Zx9!kLmQ2#vT'

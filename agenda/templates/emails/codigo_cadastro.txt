@@ -1,8 +1,0 @@
-{% autoescape off %}Olá, {{ nome }}!
-
-Seu código de confirmação é: {{ codigo }}
-
-Digite-o na tela de cadastro para concluir sua conta. Ele vale por {{ minutos }} minutos.
-
-Se você não pediu este cadastro, ignore este e-mail: nenhuma conta será criada.
-{% endautoescape %}
