@@ -6,7 +6,7 @@ from django.db.models import ProtectedError
 from django.http import HttpResponse, HttpResponseBadRequest
 from .forms import ConsultaForm, HorarioIndividualForm, HorariosLoteForm, PacienteFormCadastro, TratamentoFormCadastro,PacienteFormUpdate, GestaoObjetivosForm, StatusObjetivoForm, RemarcacaoForm
 from .models import AcessoFichaPaciente, Agenda, Consulta, Tratamento, Paciente
-from .services import agendar_consulta, criar_horario_individual, criar_horarios_lote, horarios_futuros, intervalo_semana, agrupar_por_dia, ChaveIdempotenciaReutilizada, ConflitoAgendamento, agendar_consulta, agendamento_ja_processado, remarcar_consulta, ConsultaDesatualizada, cancelar_consulta
+from .services import agendar_consulta, criar_horario_individual, criar_horarios_lote, horarios_futuros, intervalo_semana, agrupar_por_dia, ChaveIdempotenciaReutilizada, ConflitoAgendamento, agendamento_ja_processado, remarcar_consulta, ConsultaDesatualizada, cancelar_consulta
 from .services import PacienteComRegistrosClinicos, excluir_paciente, inativar_paciente, registros_clinicos
 from .services import HorarioComConsulta, remover_horario as remover_horario_service
 from .forms import TratamentoFormEdicao, VersaoForm
